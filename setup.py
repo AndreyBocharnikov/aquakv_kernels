@@ -18,8 +18,8 @@ ext_modules.append(
             "csrc/higgs_quantizer_cuda.cu",
         ],
         extra_compile_args={
-            "cxx": ["-O3", "-DTORCH_USE_CUDA_DSA"], # , '-w'
-            "nvcc": ["-O3", "-DTORCH_USE_CUDA_DSA"], # '-G' - debug , '-w' - ignore warnings, "-maxrregcount=32"
+            "cxx": ["-O3", "-DTORCH_USE_CUDA_DSA", "-w"],
+            "nvcc": ["-O3", "-DTORCH_USE_CUDA_DSA", "-w"], # '-G' - debug ,  - ignore warnings, "-maxrregcount=32"
         },
         # include_dirs=[this_dir],
     )

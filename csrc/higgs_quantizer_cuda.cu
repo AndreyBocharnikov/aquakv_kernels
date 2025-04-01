@@ -1,8 +1,122 @@
 #include <iostream>
 #include <c10/cuda/CUDAException.h>
 #include <cuda_bf16.h>
-
+#include <ATen/cuda/CUDAContext.h>
+#include <torch/extension.h>
+#include <vector>
 #include "higgs_quantizer.h"
+
+template<int kNThreads, int kDequantizedRowSize>
+struct launch_params {
+    int kNThreadsSave = kNThreads;
+    int kDequantizedRowSizeSave = kDequantizedRowSize;
+};
+
+#define DISPATCH_NTHREADS_AND_ROW_SIZE(NTHREADS, ROW_SIZE, ...) \
+    if (ROW_SIZE == 1024) {                                  \
+        if (NTHREADS == 32) {                                   \
+            using Ktraits = dequantize_kernel_traits<32, 1024>;       \
+            __VA_ARGS__();                                      \
+        } else if (NTHREADS == 64) {                            \
+            using Ktraits = dequantize_kernel_traits<64, 1024>;       \
+            __VA_ARGS__();                                      \
+        } else if (NTHREADS == 96) {                            \
+            using Ktraits = dequantize_kernel_traits<96, 1024>;       \
+            __VA_ARGS__();                                      \
+        } else if (NTHREADS == 128) {                           \
+            using Ktraits = dequantize_kernel_traits<128, 1024>;      \
+            __VA_ARGS__();                                      \
+        } else if (NTHREADS == 160) {                           \
+            using Ktraits = dequantize_kernel_traits<160, 1024>;      \
+            __VA_ARGS__();                                      \
+        } else if (NTHREADS == 192) {                           \
+            using Ktraits = dequantize_kernel_traits<192, 1024>;      \
+            __VA_ARGS__();                                      \
+        } else if (NTHREADS == 224) {                           \
+            using Ktraits = dequantize_kernel_traits<224, 1024>;      \
+            __VA_ARGS__();                                      \
+        } else if (NTHREADS == 256) {                           \
+            using Ktraits = dequantize_kernel_traits<256, 1024>;      \
+            __VA_ARGS__();                                      \
+        } else if (NTHREADS == 288) {                           \
+            using Ktraits = dequantize_kernel_traits<288, 1024>;      \
+            __VA_ARGS__();                                      \
+        } else if (NTHREADS == 320) {                           \
+            using Ktraits = dequantize_kernel_traits<320, 1024>;      \
+            __VA_ARGS__();                                      \
+        } else if (NTHREADS == 352) {                           \
+            using Ktraits = dequantize_kernel_traits<352, 1024>;      \
+            __VA_ARGS__();                                      \
+        } else if (NTHREADS == 384) {                           \
+            using Ktraits = dequantize_kernel_traits<384, 1024>;      \
+            __VA_ARGS__();                                      \
+        } else if (NTHREADS == 416) {                           \
+            using Ktraits = dequantize_kernel_traits<416, 1024>;      \
+            __VA_ARGS__();                                      \
+        } else if (NTHREADS == 448) {                           \
+            using Ktraits = dequantize_kernel_traits<448, 1024>;      \
+            __VA_ARGS__();                                      \
+        } else if (NTHREADS == 480) {                           \
+            using Ktraits = dequantize_kernel_traits<480, 1024>;      \
+            __VA_ARGS__();                                      \
+        } else if (NTHREADS == 512) {                           \
+            using Ktraits = dequantize_kernel_traits<512, 1024>;      \
+            __VA_ARGS__();                                      \
+        } else if (NTHREADS == 544) {                           \
+            using Ktraits = dequantize_kernel_traits<544, 1024>;      \
+            __VA_ARGS__();                                      \
+        } else if (NTHREADS == 576) {                           \
+            using Ktraits = dequantize_kernel_traits<576, 1024>;      \
+            __VA_ARGS__();                                      \
+        } else if (NTHREADS == 608) {                           \
+            using Ktraits = dequantize_kernel_traits<608, 1024>;      \
+            __VA_ARGS__();                                      \
+        } else if (NTHREADS == 640) {                           \
+            using Ktraits = dequantize_kernel_traits<640, 1024>;      \
+            __VA_ARGS__();                                      \
+        } else if (NTHREADS == 672) {                           \
+            using Ktraits = dequantize_kernel_traits<672, 1024>;      \
+            __VA_ARGS__();                                      \
+        } else if (NTHREADS == 704) {                           \
+            using Ktraits = dequantize_kernel_traits<704, 1024>;      \
+            __VA_ARGS__();                                      \
+        } else if (NTHREADS == 736) {                           \
+            using Ktraits = dequantize_kernel_traits<736, 1024>;      \
+            __VA_ARGS__();                                      \
+        } else if (NTHREADS == 768) {                           \
+            using Ktraits = dequantize_kernel_traits<768, 1024>;      \
+            __VA_ARGS__();                                      \
+        } else if (NTHREADS == 800) {                           \
+            using Ktraits = dequantize_kernel_traits<800, 1024>;      \
+            __VA_ARGS__();                                      \
+        } else if (NTHREADS == 832) {                           \
+            using Ktraits = dequantize_kernel_traits<832, 1024>;      \
+            __VA_ARGS__();                                      \
+        } else if (NTHREADS == 864) {                           \
+            using Ktraits = dequantize_kernel_traits<864, 1024>;      \
+            __VA_ARGS__();                                      \
+        } else if (NTHREADS == 896) {                           \
+            using Ktraits = dequantize_kernel_traits<896, 1024>;      \
+            __VA_ARGS__();                                      \
+        } else if (NTHREADS == 928) {                           \
+            using Ktraits = dequantize_kernel_traits<928, 1024>;      \
+            __VA_ARGS__();                                      \
+        } else if (NTHREADS == 960) {                           \
+            using Ktraits = dequantize_kernel_traits<960, 1024>;      \
+            __VA_ARGS__();                                      \
+        } else if (NTHREADS == 992) {                           \
+            using Ktraits = dequantize_kernel_traits<992, 1024>;      \
+            __VA_ARGS__();                                      \
+        } else if (NTHREADS == 1024) {                          \
+            using Ktraits = dequantize_kernel_traits<1024, 1024>;     \
+            __VA_ARGS__();                                      \
+        } else { \
+            AT_ERROR("not implemented for '", NTHREADS, "' threads and '" , ROW_SIZE, "' channel size"); \
+        }                                                      \
+    } else {                                                    \
+        AT_ERROR("not implemented for '", NTHREADS, "' threads and '" , ROW_SIZE, "' channel size"); \
+    }
+
 
 inline int __host__ __device__ ceildiv(int a, int b) {
   return (a + b - 1) / b;
@@ -17,11 +131,12 @@ struct __align__(64) float16 {
     float4 x, y, z, w;
 };
 
+template<int kNThreads_, int kDequantizedRowSize_>
 struct dequantize_kernel_traits {
     static constexpr int KBankWordSize = 8;
     static constexpr int kThreadsPerWarp = 32;
     
-    static constexpr int kDequantizedRowSize = 1024; // make template arg later
+    static constexpr int kDequantizedRowSize = kDequantizedRowSize_;
     static constexpr int kDequantizedByterPerElem = 2; // если делать template'ом, то save shared_mem должно быть такое же и соотв multiply_bfloat4_scalar создавать и возвращать float4
     static constexpr int kDequantizedBytesPerRow = kDequantizedRowSize * kDequantizedByterPerElem;
     static constexpr int kNLattice = 256, kDLattice = 4, kLatticeBytesPerElem = 2, KSharedMemCopy = 32;
@@ -33,7 +148,7 @@ struct dequantize_kernel_traits {
 
     static constexpr int kScaleBytesPerElem = 2;
     
-    static constexpr int kNThreads = 1024;
+    static constexpr int kNThreads = kNThreads_;
     // kRowsPerThreadBlock - минимальное значение при котором треды в тредблоке не будут простаивать так как им нечего грузить
     // можно сделать больше тредблоков и в каждом будет грузится меньшее число строк но зачем
     static constexpr int kRowsPerThreadBlock = kNThreads / kThreadsPerRow;
@@ -63,9 +178,7 @@ void higgs_dequantize_d4_n256_kernel(DequantizeParams params) {
     auto smem      = reinterpret_cast<bfloat4*>(smem_);
     auto smem_save = reinterpret_cast<bfloat4*>(smem_ + Ktraits::kSharedMemSizeLattice); // smem + Ktraits::kSharedMemSizeLattice / sizeof(bfloat4);
     auto smem_scale = reinterpret_cast<float4*>(smem_save) + Ktraits::KNLoadsForScales;
-    
-    // assert(reinterpret_cast<uintptr_t>(params.lattice_ptr) % alignof(float4) == 0);
-    // printf("threadIdx.x %d, mem adrress %d\n", threadIdx.x, reinterpret_cast<uintptr_t>(params.lattice_ptr));
+
     auto lattice_load = reinterpret_cast<float4*>(params.lattice_ptr); //// 
     auto scales_load = reinterpret_cast<float4*>(params.scales_ptr);
     auto idx_load = reinterpret_cast<int4*>(params.idx_ptr);
@@ -155,7 +268,7 @@ void higgs_dequantize_d4_n256_kernel(DequantizeParams params) {
                     for (int l = 0; l < Ktraits::KBankWordSize / 4; ++l) {
                         dequantized[l] = smem[Ktraits::KSharedMemCopy * codes_adrress[2 * thread_shift + l] + lane_id];
                     }
-                    int shift = ((i * gridDim.x + blockIdx.x) * Ktraits::kRowsPerThreadBlock * Ktraits::kDequantizedRowSize * Ktraits::kDequantizedByterPerElem) / sizeof(float4) + j * 4 * Ktraits::kNThreads + k * Ktraits::kNThreads + threadIdx.x;  // threadIdx.x = 4 * thread_group + thread_shift
+                    int shift = ((i * gridDim.x + blockIdx.x) * Ktraits::kRowsPerThreadBlock * Ktraits::kDequantizedBytesPerRow) / sizeof(float4) + j * 4 * Ktraits::kNThreads + k * Ktraits::kNThreads + threadIdx.x;  // threadIdx.x = 4 * thread_group + thread_shift
                     assert(i * gridDim.x * Ktraits::kRowsPerThreadBlock + blockIdx.x * Ktraits::kRowsPerThreadBlock < params.batch);
                     assert(16 * shift < Ktraits::kRowBytes * params.batch * Ktraits::kDLattice * Ktraits::kLatticeBytesPerElem);
                     dequantized_store[shift] = *reinterpret_cast<float4*>(dequantized);
@@ -170,91 +283,47 @@ void higgs_dequantize_d4_n256_kernel(DequantizeParams params) {
     }
 }
 
-void higgs_dequantize_d4_n256_cuda(DequantizeParams &params, cudaStream_t stream) {
-    using Ktraits = dequantize_kernel_traits;
 
+template<typename Ktraits>
+void higgs_dequantize_d4_n256_cuda_launch(DequantizeParams &params, cudaStream_t stream, int nThreadBlocks) {
+    auto kernel = &higgs_dequantize_d4_n256_kernel<Ktraits>;
+    cudaFuncSetAttribute(
+        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Ktraits::kSharedMemSize
+    );
+    // cudaFuncSetCacheConfig(kernel, cudaFuncCachePreferShared);
+    kernel<<<nThreadBlocks, Ktraits::kNThreads, Ktraits::kSharedMemSize, stream>>>(params);
+    
+    C10_CUDA_KERNEL_LAUNCH_CHECK();    
+}
+
+void higgs_dequantize_d4_n256_cuda(DequantizeParams &params, cudaStream_t stream, int channel_size) {
     int device = -1;
     cudaDeviceProp prop;
     cudaGetDevice(&device);
     cudaGetDeviceProperties(&prop, device);
     int sms = prop.multiProcessorCount;
-    // никогда не запускатеся больше чем 2 sms блоков потому что загружать очередной раз lattice в пямять это лишнее
-    // после того как lattice уже загружен тред блок может загружать сколько угодно интексов, для этого не нужен другой тредблок
-    // если батч маленький, то запуститься меньше чем sms * 2 тредблоков, если большой, то каждый тредблок сделает несколько итерацй
-    // итерация внутри одного тредблока это лучше чем перезапуск тредблока
-    int nThreadBlocks = min(sms * 2, ceildiv(params.batch, Ktraits::kRowsPerThreadBlock));
-    // printf("sms = %d, nThreadBlocks = %d, smem = %d\n", sms, nThreadBlocks, Ktraits::kSharedMemSize);
-    // int maxSharedMem;
-    // cudaDeviceGetAttribute(&maxSharedMem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
-    // printf("Max opt-in shared memory per block: %d bytes\n", maxSharedMem);
-    
+    // должно всегда запускаться 2 * sm тредблоков потому что больше не нужно чтобы избежать лишних загрузок
+    // хотя бы sm надо чтобы sm'ки не простаивали и 2 * потому что есть __syncthreads()
+    int nThreadsPerRow = channel_size / 4 / 16;
+    constexpr int kMaxThreadsPerThreadBlock = 1024, kWarpSize = 32;
+    int nRowsPerThreadBlock = min(ceildiv(params.batch, sms * 2), kMaxThreadsPerThreadBlock / nThreadsPerRow);
+    static int nThreadsPerThreadBlock = ceildiv(nRowsPerThreadBlock * nThreadsPerRow, kWarpSize) * kWarpSize;
+    int nThreadBlocks = sms * 2;
+
     cudaDeviceSetSharedMemConfig(cudaSharedMemBankSizeEightByte);
-    auto kernel = &higgs_dequantize_d4_n256_kernel<dequantize_kernel_traits>;
-    cudaFuncSetAttribute(
-        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Ktraits::kSharedMemSize
-    );
-    // cudaFuncSetCacheConfig(kernel, cudaFuncCachePreferShared);
+    std::cout << "batch" << params.batch << " sms = " << sms << " batch / 2sm " << ceildiv(params.batch, sms * 2) << " " << nRowsPerThreadBlock << " " << nThreadsPerThreadBlock << " " << channel_size << '\n';
+    DISPATCH_NTHREADS_AND_ROW_SIZE(nThreadsPerThreadBlock, channel_size, [&] {
+        higgs_dequantize_d4_n256_cuda_launch<Ktraits>(params, stream, nThreadBlocks);
+        /*
+        auto kernel = &higgs_dequantize_d4_n256_kernel<Ktraits>;
+        cudaFuncSetAttribute(
+            kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Ktraits::kSharedMemSize
+        );
+        // cudaFuncSetCacheConfig(kernel, cudaFuncCachePreferShared);
 
-    // int sharedMemPerSM = 0;
-    // cudaDeviceGetAttribute(&sharedMemPerSM, cudaDevAttrMaxSharedMemoryPerMultiprocessor, device);
-    // printf("Max Shared Memory Per SM: %d bytes\n", sharedMemPerSM);
-
-    // int maxSharedMemPerBlock = 0;
-    // cudaDeviceGetAttribute(&maxSharedMemPerBlock, cudaDevAttrMaxSharedMemoryPerBlock, device);
-    // printf("Max Shared Memory Per Block: %d bytes\n", maxSharedMemPerBlock);
-
-    // std::cout << "Dynamic shared mem" << Ktraits::kSharedMemSize << '\n';
-
-    // size_t dynamicSharedMem;
-    // cudaOccupancyAvailableDynamicSMemPerBlock(&dynamicSharedMem, kernel, nThreadBlocks, Ktraits::kNThreads);
-    // printf("Available Dynamic Shared Memory: %zu bytes\n", dynamicSharedMem);
-
-    // cudaDevAttrMaxSharedMemoryPerMultiprocessor
-
-    /*
-    
-    int numBlocksPerSM;
-    cudaError_t err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-        &numBlocksPerSM,
-        kernel,
-        Ktraits::kNThreads,
-        Ktraits::kSharedMemSize
-    );
-
-    if (err != cudaSuccess) {
-        std::cerr << "Occupancy API error: " << cudaGetErrorString(err) << std::endl;
-        return;
-    }
-    
-
-    std::cout << "Max active blocks per SM: " << numBlocksPerSM << std::endl;
-
-    int value;
-    cudaDeviceGetAttribute(&value, cudaDevAttrMaxThreadsPerBlock, device);
-    printf("Max Threads per Block: %d\n", value);
-
-    cudaDeviceGetAttribute(&value, cudaDevAttrMaxThreadsPerMultiProcessor, device);
-    printf("Max Threads per MultiProcessor: %d\n", value);
-
-    cudaDeviceGetAttribute(&value, cudaDevAttrMaxBlocksPerMultiprocessor, device);
-    printf("Max Blocks per Multiprocessor: %d\n", value);
-
-    int minGridSize, blockSize;
-    cudaOccupancyMaxPotentialBlockSize(&minGridSize, &blockSize, kernel, 0, 0);
-    printf("Suggested Block Size: %d\n", blockSize);
-
-    cudaFuncAttributes attr;
-    cudaFuncGetAttributes(&attr, kernel);
-    printf("Registers per thread: %d\n", attr.numRegs);
-    printf("Shared memory per block: %lu\n", attr.sharedSizeBytes);
-
-    size_t dynamicSharedMem;
-    cudaOccupancyAvailableDynamicSMemPerBlock(&dynamicSharedMem, kernel, nThreadBlocks, Ktraits::kNThreads);
-    printf("Available Dynamic Shared Memory: %zu bytes\n", dynamicSharedMem);
-    */
-
-    kernel<<<nThreadBlocks, Ktraits::kNThreads, Ktraits::kSharedMemSize, stream>>>(params);
-    
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    // cudaDeviceSynchronize();
+        kernel<<<nThreadBlocks, Ktraits::kNThreads, Ktraits::kSharedMemSize, stream>>>(params);
+        
+        C10_CUDA_KERNEL_LAUNCH_CHECK(); 
+        */
+    });
 }

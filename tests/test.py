@@ -65,7 +65,8 @@ def d_4_n_256_all_batches_test(max_batch_size=32768, n_tries=10):
 # d_4_n_256_all_batches_test(128 * 1024, n_tries=1)
 
 grid = torch.load("/home/aabocharnikov/EDEN4-256.pt").to(dtype=torch.bfloat16).to(device)
-test_lookup(grid, 8192, 1024)
+test_lookup(grid, 108 * 2 * 64, 1024)
+# test_lookup(grid, 8192, 1024)
 # test_lookup(grid, 64, 256)
 # test_lookup(grid, 64, 512)
 

@@ -4,7 +4,7 @@
 
 #include "higgs_quantizer.h"
 
-void higgs_dequantize_d4_n256_cuda(DequantizeParams &params, cudaStream_t stream);
+void higgs_dequantize_d4_n256_cuda(DequantizeParams &params, cudaStream_t stream, int channel_size);
 
 // TODO тут оно должно пару возвращать - индексы и scale'и
 at::Tensor higgs_quantize(at::Tensor &x) {
@@ -47,7 +47,7 @@ at::Tensor higgs_dequantize_d4_n256(at::Tensor &index, at::Tensor &scales, at::T
     at::ScalarType index_type  = index.scalar_type();
     at::ScalarType scales_type = scales.scalar_type();
     at::ScalarType lattice_type = lattice.scalar_type();
-    
+
     TORCH_CHECK(index.is_cuda());
     TORCH_CHECK(scales.is_cuda());
     TORCH_CHECK(lattice.is_cuda());
@@ -74,15 +74,18 @@ at::Tensor higgs_dequantize_d4_n256(at::Tensor &index, at::Tensor &scales, at::T
     TORCH_CHECK(lattice.stride(0) == 4); // 16 loaded bytes will end up in 8 elements - 2 values from lattice, so the elements should be contiguous
     
     int batch_size = index.size(0);
-    int n_codewords = index.size(1);
+    int n_bytes = index.size(1);
+    TORCH_CHECK(n_bytes % 16 == 0);
+    TORCH_CHECK(n_bytes / 16 <= 1024);
     constexpr int kD = 4;
+    int dequantized_channel_size = n_bytes * kD;
     float inf = std::numeric_limits<float>::infinity();
     at::Tensor dequantized = torch::full(
-        {batch_size, n_codewords * kD},
+        {batch_size, dequantized_channel_size},
         std::numeric_limits<float>::infinity(),
         torch::TensorOptions().dtype(at::kBFloat16).device(device)
     );
-    TORCH_CHECK(dequantized.stride(0) == n_codewords * kD); 
+    TORCH_CHECK(dequantized.stride(0) == dequantized_channel_size); 
 
     DequantizeParams params;
     set_dequantize_params(params, index, scales, lattice, dequantized, batch_size);
@@ -90,7 +93,7 @@ at::Tensor higgs_dequantize_d4_n256(at::Tensor &index, at::Tensor &scales, at::T
     at::cuda::CUDAGuard device_guard{(char)index.get_device()};
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     
-    higgs_dequantize_d4_n256_cuda(params, stream);
+    higgs_dequantize_d4_n256_cuda(params, stream, dequantized_channel_size);
     
     return dequantized;
 }
