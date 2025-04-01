@@ -1,0 +1,101 @@
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+
+#include "higgs_quantizer.h"
+
+void higgs_dequantize_d4_n256_cuda(DequantizeParams &params, cudaStream_t stream);
+
+// TODO тут оно должно пару возвращать - индексы и scale'и
+at::Tensor higgs_quantize(at::Tensor &x) {
+    x.scalar_type();
+
+    return x;
+}
+
+void set_dequantize_params(
+    DequantizeParams &params, 
+    at::Tensor &index, 
+    at::Tensor &scales, 
+    at::Tensor &lattice,
+    at::Tensor &dequantized, 
+    int batch_size
+) {
+    memset(&params, 0, sizeof(params));
+
+    params.batch = batch_size;
+
+    // uintptr_t ptr = reinterpret_cast<uintptr_t>(lattice.data_ptr());
+    // printf("ptr adrress %llu\n", ptr);
+    // TORCH_CHECK(ptr % alignof(float4) == 0, "lattice_ptr is not 16-byte aligned");
+    
+    params.idx_ptr         = index.data_ptr();
+    params.scales_ptr      = scales.data_ptr();
+    params.lattice_ptr     = lattice.data_ptr();
+    params.dequantized_ptr = dequantized.data_ptr();
+
+    // uintptr_t ptr = reinterpret_cast<uintptr_t>(dequantized.data_ptr());
+    // printf("ptr adrress %llu\n", ptr);
+    // TORCH_CHECK(ptr % alignof(float4) == 0, "dequantized_ptr is not 16-byte aligned");
+
+    params.idx_batch_stride   = index.stride(0);
+    params.lattice_n_stride   = lattice.stride(0);
+    params.dequantized_stride = dequantized.stride(0);
+}
+
+at::Tensor higgs_dequantize_d4_n256(at::Tensor &index, at::Tensor &scales, at::Tensor &lattice) {
+    at::ScalarType index_type  = index.scalar_type();
+    at::ScalarType scales_type = scales.scalar_type();
+    at::ScalarType lattice_type = lattice.scalar_type();
+    
+    TORCH_CHECK(index.is_cuda());
+    TORCH_CHECK(scales.is_cuda());
+    TORCH_CHECK(lattice.is_cuda());
+    int device_index = index.get_device();
+    at::Device device = index.device();
+    TORCH_CHECK(device_index == scales.get_device());
+    TORCH_CHECK(device_index == lattice.get_device());
+    TORCH_CHECK(device == scales.device());
+    TORCH_CHECK(device == lattice.device());
+    
+    TORCH_CHECK(index_type == at::ScalarType::Byte);
+    TORCH_CHECK(scales_type == at::ScalarType::BFloat16);
+    TORCH_CHECK(lattice_type == at::ScalarType::BFloat16);
+    
+    TORCH_CHECK(index.size(0) == scales.size(0));
+    TORCH_CHECK(index.dim() == 2);
+    TORCH_CHECK(scales.dim() == 1);
+    TORCH_CHECK(lattice.dim() == 2);
+    TORCH_CHECK(lattice.size(0) == 256);
+    TORCH_CHECK(lattice.size(1) == 4);
+
+    TORCH_CHECK(index.stride(1) == 1);
+    TORCH_CHECK(lattice.stride(1) == 1);
+    TORCH_CHECK(lattice.stride(0) == 4); // 16 loaded bytes will end up in 8 elements - 2 values from lattice, so the elements should be contiguous
+    
+    int batch_size = index.size(0);
+    int n_codewords = index.size(1);
+    constexpr int kD = 4;
+    float inf = std::numeric_limits<float>::infinity();
+    at::Tensor dequantized = torch::full(
+        {batch_size, n_codewords * kD},
+        std::numeric_limits<float>::infinity(),
+        torch::TensorOptions().dtype(at::kBFloat16).device(device)
+    );
+    TORCH_CHECK(dequantized.stride(0) == n_codewords * kD); 
+
+    DequantizeParams params;
+    set_dequantize_params(params, index, scales, lattice, dequantized, batch_size);
+    
+    at::cuda::CUDAGuard device_guard{(char)index.get_device()};
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+    
+    higgs_dequantize_d4_n256_cuda(params, stream);
+    
+    return dequantized;
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("higgs_quantize", &higgs_quantize, "quantization");
+    m.def("higgs_dequantize", &higgs_dequantize_d4_n256, "dequantization");
+}
