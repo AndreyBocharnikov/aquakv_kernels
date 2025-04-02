@@ -48,11 +48,13 @@ at::Tensor higgs_dequantize_d4_n256(at::Tensor &index, at::Tensor &scales, at::T
     at::ScalarType scales_type = scales.scalar_type();
     at::ScalarType lattice_type = lattice.scalar_type();
 
+    int device_index = index.get_device();
+    at::Device device = index.device();
+    
     TORCH_CHECK(index.is_cuda());
     TORCH_CHECK(scales.is_cuda());
     TORCH_CHECK(lattice.is_cuda());
-    int device_index = index.get_device();
-    at::Device device = index.device();
+    
     TORCH_CHECK(device_index == scales.get_device());
     TORCH_CHECK(device_index == lattice.get_device());
     TORCH_CHECK(device == scales.device());

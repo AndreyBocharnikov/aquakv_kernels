@@ -1,7 +1,7 @@
 import torch
 from higgs_quantization import higgs_dequantize, QuantizedTensor
 
-device = "cuda:1"
+device = "cuda:6"
 
 grid = torch.load("/home/aabocharnikov/EDEN4-256.pt").to(dtype=torch.bfloat16).to(device)
 n, d = grid.shape

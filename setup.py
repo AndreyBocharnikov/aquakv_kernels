@@ -19,7 +19,15 @@ ext_modules.append(
         ],
         extra_compile_args={
             "cxx": ["-O3", "-DTORCH_USE_CUDA_DSA", "-w"],
-            "nvcc": ["-O3", "-DTORCH_USE_CUDA_DSA", "-w"], # '-G' - debug ,  - ignore warnings, "-maxrregcount=32"
+            "nvcc": ["-O3", 
+                     "-DTORCH_USE_CUDA_DSA", 
+                     "-w", 
+                     "-U__CUDA_NO_BFLOAT16_OPERATORS__",
+                     "-U__CUDA_NO_BFLOAT16_CONVERSIONS__", 
+                     "-U__CUDA_NO_BFLOAT162_OPERATORS__",
+                     "-U__CUDA_NO_BFLOAT162_CONVERSIONS__",
+                     "--expt-relaxed-constexpr",
+                     "--expt-extended-lambda"], # '-G' - debug ,  '-w' - ignore warnings, "-maxrregcount=32"
         },
         # include_dirs=[this_dir],
     )
