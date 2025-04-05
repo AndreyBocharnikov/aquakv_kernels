@@ -32,7 +32,7 @@
 
 template<int kChannelSize_>
 struct quantize_traits {
-    static constexpr int kThreadsPerThreadBlock = 1024;
+    static constexpr int kThreadsPerThreadBlock = 256;
     static constexpr int kBytesPerElem = 2;
     static constexpr int kChannelSize = kChannelSize_;
     static constexpr int kSharedMemValues = kChannelSize * kBytesPerElem;
@@ -40,7 +40,7 @@ struct quantize_traits {
 };
 
 template <typename KLatticeTraits, typename kQuantizeTraits>
-__global__ __launch_bounds__(1024, 2)
+__global__ __launch_bounds__(256, 8)
 void higgs_quantize_d4_n256_kernel(QuantizeParams params) {
     extern __shared__ __align__(16) char smem_[];
     auto smem_lattice = reinterpret_cast<bfloat4*>(smem_);
@@ -52,7 +52,6 @@ void higgs_quantize_d4_n256_kernel(QuantizeParams params) {
     auto lattice_read = reinterpret_cast<float4*>(params.lattice_ptr);
     auto x_read = reinterpret_cast<float4*>(params.x_ptr);
     auto idx_write = reinterpret_cast<int4*>(params.idx_ptr);
-    int lane_id = threadIdx.x % kWarpSize;
 
     #pragma unroll
     for (int i = threadIdx.x; i < KLatticeTraits::kLoadsPerLattice; i += kQuantizeTraits::kThreadsPerThreadBlock) {
@@ -62,12 +61,8 @@ void higgs_quantize_d4_n256_kernel(QuantizeParams params) {
         #pragma unroll
         for (int j = 0; j < loaded_lattice_elements; ++j) {
             auto lattice_value = reinterpret_cast<bfloat4*>(&lattice_values)[j];
-            #pragma unroll
-            for (int k = 0; k < KLatticeTraits::kLatticeCopies; ++k) {
-                int smem_location = i * loaded_lattice_elements * KLatticeTraits::kLatticeCopies + j * KLatticeTraits::kLatticeCopies + k ^ lane_id; 
-                assert(8 * smem_location < KLatticeTraits::kLatticeBytes);
-                smem_lattice[smem_location] = lattice_value;
-            }
+            int smem_location = i * loaded_lattice_elements + j; 
+            smem_lattice[smem_location] = lattice_value;
         }
     }
     
@@ -76,6 +71,7 @@ void higgs_quantize_d4_n256_kernel(QuantizeParams params) {
     
     // only channel_size <= 8192 will work because 1024 threads * 16 bytes per load = 16k loaded bytes / 2 bytes per element = 8k elements
     constexpr int threads_to_load = kQuantizeTraits::kChannelSize * kQuantizeTraits::kBytesPerElem / sizeof(float4);
+    constexpr int kItersOfLoading = (threads_to_load + kQuantizeTraits::kThreadsPerThreadBlock - 1) / kQuantizeTraits::kThreadsPerThreadBlock;
     // TODO try inner for with 2/4 iters to unroll it
     for (int i = 0; i < min_rows_per_thread_block + extra_row; ++i) {
         int row_index;
@@ -86,26 +82,25 @@ void higgs_quantize_d4_n256_kernel(QuantizeParams params) {
             row_index = blockIdx.x * min_rows_per_thread_block + i;
         }
         row_shift = row_index * kQuantizeTraits::kChannelSize * kQuantizeTraits::kBytesPerElem / sizeof(float4);
-        if (threadIdx.x < threads_to_load) {
-            assert(row_index < params.batch);
-            assert(16 * (row_shift + threadIdx.x) < params.batch * kQuantizeTraits::kChannelSize * 2);
-            assert(16 * threadIdx.x < kQuantizeTraits::kSharedMemValues);
-            smem_values[threadIdx.x] = x_read[row_shift + threadIdx.x]; 
+        for (int j = 0; j < kItersOfLoading; ++j) {
+            int shift_within_row = j * kQuantizeTraits::kThreadsPerThreadBlock + threadIdx.x;
+            if (shift_within_row < threads_to_load) {
+                assert(row_index < params.batch);
+                assert(16 * (row_shift + shift_within_row) < params.batch * kQuantizeTraits::kChannelSize * 2);
+                assert(16 * shift_within_row < kQuantizeTraits::kSharedMemValues);
+                smem_values[shift_within_row] = x_read[row_shift + shift_within_row]; 
+            }
         }
         auto smem_values_read = reinterpret_cast<bfloat4*>(smem_values);
-        // size of thread_group = n = 256, so there are 4 thread_groups because there are 1024 threads in threadBlock
-        // each thread_group processes 4 elements, so in total 16 elements of a row is processed in 1 iteration of for loop 
-        constexpr int kNThreadGroups = kQuantizeTraits::kThreadsPerThreadBlock / KLatticeTraits::kN; // 1024 / 256 = 4
-        constexpr int kNElementsProcessedPerPass = kNThreadGroups * KLatticeTraits::kD; // 4 * 4 = 16
+        // kNThreadGroups
         int thread_group = threadIdx.x / KLatticeTraits::kN;
         int thread_shift = threadIdx.x % KLatticeTraits::kN;
         __syncthreads();
         
         #pragma unroll
-        // 1024 / 16 = 64 => 0..63 * 16 * 2 / 8 + 0..3 => 0 - 0..3, 1 - 4..7, ..., 63 - 252..255
-        for (int j = 0; j < kQuantizeTraits::kChannelSize / kNElementsProcessedPerPass; ++j) {
-            bfloat4 lattice_value = smem_lattice[KLatticeTraits::kLatticeCopies * thread_shift + lane_id];
-            bfloat4 x_value = smem_values_read[j * kNElementsProcessedPerPass * kQuantizeTraits::kBytesPerElem / kSmemWordSize + thread_group];
+        for (int j = 0; j < kQuantizeTraits::kChannelSize / KLatticeTraits::kD; ++j) {
+            bfloat4 lattice_value = smem_lattice[thread_shift];
+            bfloat4 x_value = smem_values_read[j * KLatticeTraits::kD * kQuantizeTraits::kBytesPerElem / kSmemWordSize + thread_group];
             float2 dot_norm = dot_and_norm(x_value, lattice_value);
             float res = -2 * dot_norm.x + dot_norm.y;
             uint8_t index = thread_shift;
@@ -129,9 +124,8 @@ void higgs_quantize_d4_n256_kernel(QuantizeParams params) {
             
             constexpr int kValuesPerThreadGroup = KLatticeTraits::kN / kWarpSize; // 256 / 32 = 8
             // 
-            if (threadIdx.x / kWarpSize % kValuesPerThreadGroup == 0 && threadIdx.x % KLatticeTraits::kN < kValuesPerThreadGroup) {
-                // 0, 1, ..., 7, 256, 257, ..., 263, ..., 512, 513, ..., 519, 768, 769, ..., 775
-                auto res_index = smem_reduce[threadIdx.x / KLatticeTraits::kN * kValuesPerThreadGroup + threadIdx.x % kWarpSize];
+            if (threadIdx.x < kValuesPerThreadGroup) {
+                auto res_index = smem_reduce[threadIdx.x];
                 res = res_index.x;
                 index = uint8_t(res_index.y);
 
@@ -147,13 +141,13 @@ void higgs_quantize_d4_n256_kernel(QuantizeParams params) {
             }
             __syncwarp();
 
-            if (threadIdx.x % KLatticeTraits::kN == 0) {
-                smem_save[j * kNThreadGroups + threadIdx.x / KLatticeTraits::kN] = index;
+            if (threadIdx.x == 0) {
+                smem_save[j] = index;
             }
             __syncthreads();
         }
     
-        constexpr int kSharedMemOutput = kQuantizeTraits::kChannelSize / KLatticeTraits::kD; 
+        constexpr int kSharedMemOutput = kQuantizeTraits::kChannelSize / KLatticeTraits::kD;
         #pragma unroll
         for (int j = threadIdx.x; j < kSharedMemOutput / kBytesPerLoad; j += kQuantizeTraits::kThreadsPerThreadBlock) {
             idx_write[row_index * kSharedMemOutput / kBytesPerLoad + j] = smem_out[j];
@@ -175,7 +169,7 @@ void higgs_quantize_d4_n256_cuda_launch(QuantizeParams &params, cudaStream_t str
         kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSharedMemTotal
     );
     // cudaFuncSetCacheConfig(kernel, cudaFuncCachePreferShared);
-    kernel<<<2 * sms, kQuantizeTraits::kThreadsPerThreadBlock, kSharedMemTotal, stream>>>(params);
+    kernel<<<8 * sms, kQuantizeTraits::kThreadsPerThreadBlock, kSharedMemTotal, stream>>>(params);
 
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     // cudaDeviceSynchronize();

@@ -31,16 +31,15 @@ struct lattice_traits {
     static constexpr int kD = 4;
     static constexpr int kN = 256;
     static constexpr int kBytesPerLatticeElem = 2;
-    static constexpr int kLatticeCopies = 32;
-    static constexpr int kLatticeBytes = kN * kD * kBytesPerLatticeElem * kLatticeCopies;
-    static constexpr int kLoadsPerLattice = kN * kD * kBytesPerLatticeElem / kBytesPerLoad;
+    static constexpr int kLatticeBytes = kN * kD * kBytesPerLatticeElem;
+    static constexpr int kLoadsPerLattice = kLatticeBytes / kBytesPerLoad;
     static constexpr int kSmemWordSize = 8;
 };
 
 struct QuantizeParams {
     int batch;
     int channel_size;
-    
+
     void *__restrict__ debug;
     void *__restrict__ x_ptr;
     void *__restrict__ lattice_ptr;

@@ -57,7 +57,7 @@ set_seed(42)
 
 grid = torch.load("/home/aabocharnikov/EDEN4-256.pt").to(dtype=torch.bfloat16).to(device)
 grid_norm = torch.linalg.norm(grid, dim=1).square()
-my_times, ref_times = benchmakr(grid, grid_norm, 128, 1024)
+my_times, ref_times = benchmakr(grid, grid_norm, 24 * 1024, 1024)
 n_iters = 100
 my_mean_time = 1e6 * (sum(my_times) / len(my_times))
 ref_mean_time = 1e6 * sum(ref_times) / len(ref_times)
