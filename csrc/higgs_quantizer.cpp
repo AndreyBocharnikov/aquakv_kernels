@@ -12,11 +12,13 @@ void set_quantize_params(
     at::Tensor &x,
     at::Tensor &lattice,
     at::Tensor &quantized, 
-    int batch_size
+    int batch_size,
+    int channel_size
 ) {
     memset(&params, 0, sizeof(params));
 
     params.batch = batch_size;
+    params.channel_size = channel_size;
 
     params.x_ptr = x.data_ptr();
     params.lattice_ptr = lattice.data_ptr();
@@ -138,7 +140,7 @@ at::Tensor higgs_quantize_d4_n256(at::Tensor &x, at::Tensor &lattice) {
     TORCH_CHECK(quantized.stride(0) == quantized_size); 
     
     QuantizeParams params;
-    set_quantize_params(params, x, lattice, quantized, x.size(0));
+    set_quantize_params(params, x, lattice, quantized, x.size(0), x.size(1));
 
     at::cuda::CUDAGuard device_guard{(char)x.get_device()};
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();

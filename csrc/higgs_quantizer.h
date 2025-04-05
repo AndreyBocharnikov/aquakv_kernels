@@ -39,7 +39,8 @@ struct lattice_traits {
 
 struct QuantizeParams {
     int batch;
-
+    int channel_size;
+    
     void *__restrict__ debug;
     void *__restrict__ x_ptr;
     void *__restrict__ lattice_ptr;

@@ -6,6 +6,30 @@
 
 #include "higgs_quantizer.h"
 
+#define DISPATCH_ROW_SIZE(CHANNEL_SIZE, ...) \
+    if (CHANNEL_SIZE == 128) { \
+        using kQuantizeTraits = quantize_traits<128>; \
+        __VA_ARGS__(); \
+    } else if (CHANNEL_SIZE == 256) { \
+        using kQuantizeTraits = quantize_traits<256>; \
+        __VA_ARGS__(); \
+    } else if (CHANNEL_SIZE == 512) { \
+        using kQuantizeTraits = quantize_traits<512>; \
+        __VA_ARGS__(); \
+    } else if (CHANNEL_SIZE == 1024) { \
+        using kQuantizeTraits = quantize_traits<1024>; \
+        __VA_ARGS__(); \
+    } else if (CHANNEL_SIZE == 2048) { \
+        using kQuantizeTraits = quantize_traits<2048>; \
+        __VA_ARGS__(); \
+    } else if (CHANNEL_SIZE == 4096) { \
+        using kQuantizeTraits = quantize_traits<4096>; \
+        __VA_ARGS__(); \
+    } else if (CHANNEL_SIZE == 8192) { \
+        using kQuantizeTraits = quantize_traits<8192>; \
+        __VA_ARGS__(); \
+    }
+
 template<int kChannelSize_>
 struct quantize_traits {
     static constexpr int kThreadsPerThreadBlock = 1024;
@@ -137,14 +161,11 @@ void higgs_quantize_d4_n256_kernel(QuantizeParams params) {
     }
 }
 
-void higgs_quantize_d4_n256_cuda(QuantizeParams &params, cudaStream_t stream) {
+template <typename kQuantizeTraits>
+void higgs_quantize_d4_n256_cuda_launch(QuantizeParams &params, cudaStream_t stream) {
     constexpr int sms = 108;
-    cudaDeviceSetSharedMemConfig(cudaSharedMemBankSizeEightByte);
-    
     using kLatticeTraits = lattice_traits;
-    // TODO make a dispatch here
-    using kQuantizeTraits = quantize_traits<1024>;
-    
+
     constexpr int kSharedMemOutput = kQuantizeTraits::kChannelSize / kLatticeTraits::kD;
     constexpr int kSharedMemTotal = kLatticeTraits::kLatticeBytes + kQuantizeTraits::kSharedMemValues + kQuantizeTraits::kSharedMemReduce + kSharedMemOutput;
 
@@ -158,4 +179,12 @@ void higgs_quantize_d4_n256_cuda(QuantizeParams &params, cudaStream_t stream) {
 
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     // cudaDeviceSynchronize();
+}
+
+void higgs_quantize_d4_n256_cuda(QuantizeParams &params, cudaStream_t stream) {
+    cudaDeviceSetSharedMemConfig(cudaSharedMemBankSizeEightByte);
+    
+    DISPATCH_ROW_SIZE(params.channel_size, [&] {
+        higgs_quantize_d4_n256_cuda_launch<kQuantizeTraits>(params, stream);
+    });
 }
