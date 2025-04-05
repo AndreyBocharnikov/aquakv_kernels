@@ -1,4 +1,50 @@
 #pragma once 
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+
+const int kBytesPerLoad = 16;
+const int kSmemWordSize = 8;
+constexpr int kWarpSize = 32;
+    
+inline int __host__ __device__ ceildiv(int a, int b) {
+    return (a + b - 1) / b;
+}
+  
+struct __align__(8) bfloat4 {
+    __nv_bfloat162 lo;
+    __nv_bfloat162 hi;
+};
+
+inline float2 __device__ dot_and_norm(bfloat4 a, bfloat4 b) {
+    float2 a_float = __bfloat1622float2(a.lo);
+    float2 b_float = __bfloat1622float2(b.lo);
+    float dot = a_float.x * b_float.x + a_float.y * b_float.y;
+    float norm = b_float.x * b_float.x + b_float.y * b_float.y;
+    a_float = __bfloat1622float2(a.hi);
+    b_float = __bfloat1622float2(b.hi);
+    dot += a_float.x * b_float.x + a_float.y * b_float.y;
+    norm += b_float.x * b_float.x + b_float.y * b_float.y;
+    return {dot, norm};
+}
+
+struct lattice_traits {
+    static constexpr int kD = 4;
+    static constexpr int kN = 256;
+    static constexpr int kBytesPerLatticeElem = 2;
+    static constexpr int kLatticeCopies = 32;
+    static constexpr int kLatticeBytes = kN * kD * kBytesPerLatticeElem * kLatticeCopies;
+    static constexpr int kLoadsPerLattice = kN * kD * kBytesPerLatticeElem / kBytesPerLoad;
+    static constexpr int kSmemWordSize = 8;
+};
+
+struct QuantizeParams {
+    int batch;
+
+    void *__restrict__ debug;
+    void *__restrict__ x_ptr;
+    void *__restrict__ lattice_ptr;
+    void *__restrict__ idx_ptr;
+};
 
 struct DequantizeParams {
     int batch;

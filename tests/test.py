@@ -6,7 +6,7 @@ import tqdm
 from higgs_quantization import higgs_dequantize, QuantizedTensor
 from utils import set_seed
 
-device = "cuda:1"
+device = "cuda:0"
 
 def max_abs_value(a, b):
     return torch.max(torch.abs(a - b))
@@ -50,13 +50,13 @@ def test_lookup(grid, B, channel_size, use_scales=False, rows_check=None):
     # inf_indices = torch.nonzero(inf_mask, as_tuple=False)
     # assert torch.all(torch.isfinite(prediction)), inf_indices
     # print(torch.max(torch.abs(prediction - reference)))
-    # for b in range(B):
-        # if not torch.allclose(prediction[b], reference[b]):
-            # print(b)
-            # break
+    for b in range(B):
+        if not torch.allclose(prediction[b], reference[b]):
+            print(b)
+            break
             # print(b, torch.allclose(prediction[b], reference[b]))
-    # print(prediction[16, :128])
-    # print(reference[16, :128] / scales[16])
+    print(prediction[0, :128])
+    print(reference[0, :128])
     # print(prediction[16, :128] / (reference[16, :128] / scales[16]))
     assert torch.allclose(prediction, reference)
     # assert n_diff(prediction, reference) == 0, (n_diff(prediction, reference), torch.nonzero(prediction[0] - reference[0], as_tuple=False).squeeze(), torch.nonzero(prediction[1] - reference[1], as_tuple=False).squeeze(), prediction.shape, B) 
@@ -81,12 +81,19 @@ def d_4_n_256_all_batches_test(max_batch_size=32768, channel_size=1024, use_scal
 
 MAX_BATCH_SIZE = 128 * 1024
 MID_BATCH_SIZE = 32 * 1024
-d_4_n_256_all_batches_test(MID_BATCH_SIZE, channel_size=256, use_scales=True, n_tries=1)
-d_4_n_256_all_batches_test(MID_BATCH_SIZE, channel_size=512, use_scales=True, n_tries=1)
-d_4_n_256_all_batches_test(MID_BATCH_SIZE, channel_size=1024, use_scales=True, n_tries=1)
-d_4_n_256_all_batches_test(MID_BATCH_SIZE, channel_size=2048, use_scales=True, n_tries=1)
-# set_seed(42)
-# grid = torch.load("/home/aabocharnikov/EDEN4-256.pt").to(dtype=torch.bfloat16).to(device)
+# d_4_n_256_all_batches_test(MID_BATCH_SIZE, channel_size=128, use_scales=True, n_tries=1)
+# d_4_n_256_all_batches_test(MID_BATCH_SIZE, channel_size=256, use_scales=True, n_tries=1)
+# d_4_n_256_all_batches_test(MID_BATCH_SIZE, channel_size=512, use_scales=True, n_tries=1)
+# d_4_n_256_all_batches_test(MID_BATCH_SIZE, channel_size=1024, use_scales=True, n_tries=1) 25400
+# d_4_n_256_all_batches_test(MID_BATCH_SIZE, channel_size=2048, use_scales=True, n_tries=1)
+
+set_seed(42)
+grid = torch.load("/home/aabocharnikov/EDEN4-256.pt").to(dtype=torch.bfloat16).to(device)
+# for b in tqdm.tqdm(range(1, 8192)):
+    # test_lookup(grid, b, 128, use_scales=False)
+    # test_lookup(grid, b, 128, use_scales=True)
+test_lookup(grid, 433, 128, use_scales=False)
+# test_lookup(grid, 1, 128, use_scales=True)
 # test_lookup(grid, 64, 1024)
 # for b in tqdm.tqdm(range(3458, 8192)):
     # test_lookup(grid, b, 1024, True)

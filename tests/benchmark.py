@@ -62,13 +62,14 @@ set_seed(42)
 
 grid = torch.load("/home/aabocharnikov/EDEN4-256.pt").to(dtype=torch.bfloat16).to(device)
 n_iters = 100
+c = 128
 for batch_sizes, name in zip(
         [list(range(16, 128, 16)), list(range(128, 512, 128)) + list(range(512, 2048, 512)) + list(range(2048, 4 * 2048, 1024)), list(range(8 * 2048, 128 * 1024 + 1, 8 * 2048))], 
         ["small batches", "mid batches", "big_batches"]):
     all_my_times = []
     all_ref_times = []
     for batch_size in batch_sizes:
-        my_time, ref_time = benchmakr(grid, batch_size, 1024, n_iters=n_iters)
+        my_time, ref_time = benchmakr(grid, batch_size, c, n_iters=n_iters)
         my_kernel_avg_time = sum(my_time) / n_iters
         reference_avg_time = sum(ref_time) / n_iters
         print("Batch size = ", batch_size, f'Reference operation average time: {reference_avg_time * 1e6:.2f} µs', f'My custom kernel average time: {my_kernel_avg_time * 1e6:.2f} µs')
@@ -79,7 +80,10 @@ for batch_sizes, name in zip(
     all_ref_times = np.array(all_ref_times).T * 1e6
 
     fig, ax = plt.subplots()
-    w = np.array(batch_sizes) / 16
+    if batch_sizes[0] == 16:
+        w = 2
+    else:
+        w = np.array(batch_sizes) / 16
     vp1 = ax.violinplot(all_my_times, batch_sizes, widths=w, showmeans=True, showmedians=True, showextrema=False)
     vp2 = ax.violinplot(all_ref_times, batch_sizes, widths=w, showmeans=True, showmedians=True, showextrema=False)
 
@@ -99,7 +103,7 @@ for batch_sizes, name in zip(
     # Plot settings
     ax.set_xlabel('Batch Size')
     ax.set_ylabel('Time (microseconds)')
-    if batch_sizes[0] > 128:
+    if batch_sizes[0] >= 128:
         ax.set_xscale('log')
     ax.set_xticks(batch_sizes)
     ax.set_xticklabels(batch_sizes) 
@@ -107,4 +111,4 @@ for batch_sizes, name in zip(
     ax.grid(True)
     ax.legend(loc='upper left')
 
-    plt.savefig(f"dequantization_c=1024_{name}.png", dpi=1200, bbox_inches='tight')
+    plt.savefig(f"dequantization_c={c}_{name}.png", dpi=1200, bbox_inches='tight')

@@ -16,9 +16,10 @@ ext_modules.append(
         sources=[
             "csrc/higgs_quantizer.cpp",
             "csrc/higgs_quantizer_cuda.cu",
+            "csrc/higgs_quantization_cuda.cu"
         ],
         extra_compile_args={
-            "cxx": ["-O3", "-DTORCH_USE_CUDA_DSA", "-w"],
+            "cxx": ["-O3", "-DTORCH_USE_CUDA_DSA", "-w", '-lineinfo'],
             "nvcc": ["-O3", 
                      "-DTORCH_USE_CUDA_DSA", 
                      "-w", 
@@ -27,7 +28,9 @@ ext_modules.append(
                      "-U__CUDA_NO_BFLOAT162_OPERATORS__",
                      "-U__CUDA_NO_BFLOAT162_CONVERSIONS__",
                      "--expt-relaxed-constexpr",
-                     "--expt-extended-lambda"], # '-G' - debug ,  '-w' - ignore warnings, "-maxrregcount=32"
+                     "--expt-extended-lambda"] 
+                    #  '-G', 
+                    #  '-lineinfo'], # '-G' - debug ,  '-w' - ignore warnings, "-maxrregcount=32"
         },
         # include_dirs=[this_dir],
     )

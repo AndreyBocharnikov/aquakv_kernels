@@ -7,15 +7,6 @@
 #include "higgs_quantizer.h"
 
 
-inline int __host__ __device__ ceildiv(int a, int b) {
-  return (a + b - 1) / b;
-}
-
-struct __align__(8) bfloat4 {
-    __nv_bfloat162 lo;
-    __nv_bfloat162 hi;
-};
-
 struct __align__(64) float16 {
     float4 x, y, z, w;
 };
@@ -155,10 +146,15 @@ void higgs_dequantize_d4_n256_kernel(DequantizeParams params, dequantize_kernel_
             for (int j = 0; j < kSharedMemoryReads; ++j) {
                 for (int k = 0; k < 4; ++k) {
                     if (8 * (j * traits.nActiveThreads + k * traits.nActiveThreads / 4 + thread_group) < last_part_bytes_loaded) {
-                        // j = 0 k = 0 0..3 => 0; 4..7 => 1; ...; 12..15 => 3
-                        // j = 0 k = 1 0..3 => 4
                         int2 codes = smem_read[j * traits.nActiveThreads + k * traits.nActiveThreads / 4 + thread_group];
                         const uint8_t* codes_adrress = reinterpret_cast<const uint8_t*>(&codes);
+                        // in case when channels_size = 64 / 128 and d=4 we have 1 or 2 activeThreads
+                        // in case when channels_size = 32 / 64 and d=2 we also have only 1 or 2 activeThreads
+                        // so this if can be constexpr in case of template impl, and thread_shift, thread_group can be const variables to
+                        // doesn't work because nActiveThreads can be equal to 6 in there are 3 rows and 2 threads per row
+                        // if (traits.nActiveThreads < 4) {
+                            // thread_shift = threadIdx.x % 4 + traits.nActiveThreads * (k % traits.nActiveThreads);
+                        // }
                         #pragma unroll
                         for (int l = 0; l < traits.KBankWordSize / 4; ++l) {
                             dequantized[l] = smem[traits.KSharedMemCopy * codes_adrress[2 * thread_shift + l] + lane_id];
@@ -172,6 +168,7 @@ void higgs_dequantize_d4_n256_kernel(DequantizeParams params, dequantize_kernel_
                         dequantized[0] = multiply_bfloat4_scalar(dequantized[0], smem_scale[output_row_index]);
                         dequantized[1] = multiply_bfloat4_scalar(dequantized[1], smem_scale[output_row_index]);
                         dequantized_store[shift] = *reinterpret_cast<float4*>(dequantized);
+                        // 6 
                     }
                 }
             }
