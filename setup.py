@@ -28,8 +28,8 @@ ext_modules.append(
                      "-U__CUDA_NO_BFLOAT162_OPERATORS__",
                      "-U__CUDA_NO_BFLOAT162_CONVERSIONS__",
                      "--expt-relaxed-constexpr",
-                     "--expt-extended-lambda"] 
-                    #  '-G', 
+                     "--expt-extended-lambda"]
+                    #  '-G'] 
                     #  '-lineinfo'], # '-G' - debug ,  '-w' - ignore warnings, "-maxrregcount=32"
         },
         # include_dirs=[this_dir],

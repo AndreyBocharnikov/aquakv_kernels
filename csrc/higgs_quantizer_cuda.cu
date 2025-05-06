@@ -67,7 +67,7 @@ __device__ __forceinline__ bfloat4 multiply_bfloat4_scalar(bfloat4 a, __nv_bfloa
 
 __global__ __launch_bounds__(1024, 2)
 void higgs_dequantize_d4_n256_kernel(DequantizeParams params, dequantize_kernel_traits traits) {
-    
+
     extern __shared__ __align__(16) char smem_[];
     auto smem      = reinterpret_cast<bfloat4*>(smem_);
     auto smem_save = reinterpret_cast<bfloat4*>(smem_ + traits.kSharedMemSizeLattice); // smem + Ktraits::kSharedMemSizeLattice / sizeof(bfloat4);
@@ -113,7 +113,9 @@ void higgs_dequantize_d4_n256_kernel(DequantizeParams params, dequantize_kernel_
             }
             #pragma unroll
             for (int i = threadIdx.x; i < traits.nRowsPerThreadBlock; i += blockDim.x) {
-                smem_scale[i] = scales_load[rowIndexThreadBlockGranularity + i];
+                if (rowIndexThreadBlockGranularity + i < params.batch) {
+                    smem_scale[i] = scales_load[rowIndexThreadBlockGranularity + i];
+                }
             }
             __syncthreads();
 
