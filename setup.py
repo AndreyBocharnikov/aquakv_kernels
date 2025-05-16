@@ -15,8 +15,9 @@ ext_modules.append(
         name="higgs_quantization_cuda",
         sources=[
             "csrc/higgs_quantizer.cpp",
-            "csrc/higgs_quantizer_cuda.cu",
-            "csrc/higgs_quantization_cuda.cu"
+            # "csrc/higgs_quantizer_cuda.cu",
+            # "csrc/higgs_quantization_cuda.cu",
+            "csrc/higgs_dequantization_full.cu",
         ],
         extra_compile_args={
             "cxx": ["-O3", "-DTORCH_USE_CUDA_DSA", "-w", '-lineinfo'],

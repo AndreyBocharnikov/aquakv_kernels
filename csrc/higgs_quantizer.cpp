@@ -6,6 +6,7 @@
 
 void higgs_quantize_d4_n256_cuda(QuantizeParams &params, cudaStream_t stream);
 void higgs_dequantize_d4_n256_cuda(DequantizeParams &params, cudaStream_t stream, int channel_size);
+void higgs_dequantize_d4_n256_full_cuda(DequantizeFullParams &params, cudaStream_t stream);
 
 void set_quantize_params(
     QuantizeParams &params,
@@ -55,6 +56,38 @@ void set_dequantize_params(
     params.dequantized_stride = dequantized.stride(0);
 }
 
+void set_dequantize_full_params(
+    DequantizeFullParams &params,
+    int batch, 
+    int channel_size,
+    int n,
+    int d,
+    float hadamard_scale,
+    at::Tensor &index,
+    at::Tensor &scales,
+    at::Tensor &lattice,
+    at::Tensor &add_prediction,
+    at::Tensor &dequantized
+) {
+    memset(&params, 0, sizeof(params));
+    
+    params.batch = batch;
+    params.channel_size = channel_size;
+    params.n = n;
+    params.d = d;
+
+    params.hadamard_scale = hadamard_scale;
+    
+    params.dequantized_stride = dequantized.stride(0) * dequantized.element_size();
+    
+    params.idx_ptr = index.data_ptr();
+    params.scales_ptr = scales.data_ptr();
+    params.lattice_ptr = lattice.data_ptr();
+    params.add_ptr = add_prediction.data_ptr();
+    params.dequantized_ptr = dequantized.data_ptr();
+}
+
+/*
 at::Tensor higgs_dequantize_d4_n256(at::Tensor &index, at::Tensor &scales, at::Tensor &lattice) {
     at::ScalarType index_type  = index.scalar_type();
     at::ScalarType scales_type = scales.scalar_type();
@@ -132,11 +165,6 @@ at::Tensor higgs_quantize_d4_n256(at::Tensor &x, at::Tensor &lattice) {
         {x.size(0), quantized_size},
         torch::TensorOptions().dtype(at::kByte).device(device)
     );
-    at::Tensor debug = torch::zeros(
-        {2 * 108, 1024},
-        torch::TensorOptions().dtype(at::kBool).device(device)
-    );
-
     TORCH_CHECK(quantized.stride(0) == quantized_size); 
     
     QuantizeParams params;
@@ -149,9 +177,73 @@ at::Tensor higgs_quantize_d4_n256(at::Tensor &x, at::Tensor &lattice) {
 
     return quantized;
 }
+*/
 
+at::Tensor higgs_dequantize_full(at::Tensor &index, at::Tensor &scales, at::Tensor &lattice, at::Tensor &add_prediction, float hadamard_scale) {
+    at::ScalarType index_type = index.scalar_type();
+    at::ScalarType scales_type = scales.scalar_type();
+    at::ScalarType lattice_type = lattice.scalar_type();
+    at::ScalarType add_prediction_type = add_prediction.scalar_type();
+    
+    TORCH_CHECK(index_type == at::ScalarType::Byte);
+    TORCH_CHECK(scales_type == at::ScalarType::BFloat16);
+    TORCH_CHECK(lattice_type == at::ScalarType::BFloat16);
+    TORCH_CHECK(add_prediction_type == at::ScalarType::BFloat16);
+
+    TORCH_CHECK(index.is_cuda());
+    TORCH_CHECK(scales.is_cuda());
+    TORCH_CHECK(lattice.is_cuda());
+    TORCH_CHECK(add_prediction.is_cuda());
+
+    int n = lattice.size(0);
+    int d = lattice.size(1);
+
+    int batch_size = index.size(0);
+    int quantized_channel_size = index.size(1);
+
+    int device_index = index.get_device();
+    at::Device device = index.device();
+    
+    TORCH_CHECK(device_index == lattice.get_device());
+    TORCH_CHECK(device_index == scales.get_device());
+    TORCH_CHECK(device_index == add_prediction.get_device());
+    
+    TORCH_CHECK(device == lattice.device());
+    TORCH_CHECK(device == scales.device());
+    TORCH_CHECK(device == add_prediction.device());
+
+    at::Tensor dequantized = torch::full(
+        {batch_size, quantized_channel_size * d},
+        std::numeric_limits<float>::infinity(),
+        torch::TensorOptions().dtype(at::kBFloat16).device(device)
+    );
+    
+    DequantizeFullParams params;
+    set_dequantize_full_params(
+        params, 
+        batch_size, 
+        quantized_channel_size * d,
+        n,
+        d,
+        hadamard_scale,
+        index,
+        scales,
+        lattice,
+        add_prediction,
+        dequantized
+    );
+
+    at::cuda::CUDAGuard device_guard{(char)device_index};
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    higgs_dequantize_d4_n256_full_cuda(params, stream);
+
+    return dequantized;
+}
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("higgs_quantize", &higgs_quantize_d4_n256, "quantization");
-    m.def("higgs_dequantize", &higgs_dequantize_d4_n256, "dequantization");
+    // m.def("higgs_quantize", &higgs_quantize_d4_n256, "quantization");
+    // m.def("higgs_dequantize", &higgs_dequantize_d4_n256, "dequantization");
+    m.def("higgs_dequantize_full", &higgs_dequantize_full, "full_dequantization");
+    
 }

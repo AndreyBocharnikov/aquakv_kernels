@@ -6,6 +6,13 @@ const int kBytesPerLoad = 16;
 const int kSmemWordSize = 8;
 constexpr int kWarpSize = 32;
     
+constexpr int cilog2(int val) { return val > 0 ? 1 + cilog2(val >> 1) : -1; }
+
+template <typename T>
+constexpr T constexpr_min(T a, T b) {
+    return a < b ? a : b;
+}
+
 inline int __host__ __device__ ceildiv(int a, int b) {
     return (a + b - 1) / b;
 }
@@ -56,5 +63,20 @@ struct DequantizeParams {
     void *__restrict__ idx_ptr;
     void *__restrict__ scales_ptr;
     void *__restrict__ lattice_ptr;
+    void *__restrict__ dequantized_ptr;
+};
+
+struct DequantizeFullParams {
+    int batch;
+    int channel_size;
+    int n, d;
+    float hadamard_scale;
+
+    int64_t dequantized_stride;
+
+    void *__restrict__ idx_ptr;
+    void *__restrict__ scales_ptr;
+    void *__restrict__ lattice_ptr;
+    void *__restrict__ add_ptr;
     void *__restrict__ dequantized_ptr;
 };
