@@ -31,7 +31,7 @@ struct higgs_dequantize_d4_n256_full_kernel_traits {
     
     // Hadamard params
     static constexpr int kNThreadsPerChannelHadamard = kChannelSize / 8;
-    static constexpr int kLogNThreadsPerChannelInWarp = constexpr_min(32, cilog2(kNThreadsPerChannelHadamard));
+    static constexpr int kLogNThreadsPerChannelInWarp = cilog2(constexpr_min(32, kNThreadsPerChannelHadamard));
     static constexpr int kNWarpsPerChannel = kNThreadsPerChannelHadamard / 32;
 
     static constexpr int kSharedMemSizeHadamardTranspose = kNWarpsPerChannel > 1 ? kNThreads * sizeof(float2) : 0;
@@ -79,7 +79,7 @@ inline __device__ void exchange(float dequantized[8], float2 *smem) {
     int warp_idx = threadIdx.x / 32 % kNWarpsPerChannel;
     int lane_idx = threadIdx.x % 32;
     int reverse_warp_idx = threadIdx.x % kNWarpsPerChannel;
-    int shift_within_warp = threadIdx.x / kNWarpsPerChannel;
+    int shift_within_warp = threadIdx.x % kNThreadsPerChannel / kNWarpsPerChannel;
     // для d=2 видимо word smem'а будет не по 8 байт, а по 4 поэтому и грузить нужно будет по другому. Хотя из-за этого будет больше синхронизаций
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -96,7 +96,7 @@ inline __device__ void exchange(float dequantized[8], float2 *smem) {
 }
 
 template<typename traits>
-__global__ void higgs_dequantize_d4_n256_full_kernel(DequantizeFullParams params, int n_iters, int rows_per_threadBlock) {
+__global__ void higgs_dequantize_d4_n256_full_kernel(DequantizeFullParams params, int n_iters_full, int rows_per_threadBlock, int extra_row) {
     extern __shared__ __align__(16) char smem_[];
     auto smem      = reinterpret_cast<bfloat4*>(smem_);
     auto smem_save_index = reinterpret_cast<int4*>(smem_ + traits::kSharedMemSizeLattice); // smem + Ktraits::kSharedMemSizeLattice / sizeof(bfloat4);
@@ -126,22 +126,33 @@ __global__ void higgs_dequantize_d4_n256_full_kernel(DequantizeFullParams params
         }
     }
 
-    
-    int extra_row = blockIdx.x < (params.batch - n_iters * rows_per_threadBlock * gridDim.x);
-    for (int i = 0; i < n_iters + extra_row; ++i) {
-        int last_rows_per_threadBlock = i == n_iters ? 1 : rows_per_threadBlock;
-        
-        int row_threadBlock_level = i * gridDim.x * rows_per_threadBlock + blockIdx.x * last_rows_per_threadBlock;
+    int n_iters = n_iters_full + (rows_per_threadBlock > 0) + (blockIdx.x < extra_row);
+    for (int i = 0; i < n_iters; ++i) {
+        int row_threadBlock_level;
+        int operating_n_rows;
+        if (i < n_iters_full) {
+            operating_n_rows = traits::kMaxRowsPerThreadBlock;
+            row_threadBlock_level = (i * gridDim.x + blockIdx.x) * operating_n_rows;
+        } else {
+            if (i == n_iters_full) {
+                // we can be here only if rows_per_threadBlock > 0 or extra_row == 1 (or both)
+                operating_n_rows = rows_per_threadBlock > 0 ? rows_per_threadBlock : 1;
+                row_threadBlock_level = n_iters_full * gridDim.x * traits::kMaxRowsPerThreadBlock + blockIdx.x * operating_n_rows;
+            } else {
+                // case when rows_per_threadBlock > 0 and extra_row = 1
+                operating_n_rows = 1;
+                row_threadBlock_level = n_iters_full * gridDim.x * traits::kMaxRowsPerThreadBlock + gridDim.x * rows_per_threadBlock + blockIdx.x * operating_n_rows;
+            }
+        }
+
         int row_index = row_threadBlock_level + threadIdx.x / traits::kThreadsPerChannelToLoad;
         int row_scale = row_threadBlock_level + threadIdx.x;
         
-        // int row = i * gridDim.x * rows_per_threadBlock + blockIdx.x * last_rows_per_threadBlock + threadIdx.x / traits::kThreadsPerChannelToLoad;
-        // int row_shift_bytes = row * traits::kThreadsPerChannelToLoad + threadIdx.x % traits::kThreadsPerChannelToLoad;
-        if (threadIdx.x < last_rows_per_threadBlock * traits::kThreadsPerChannelToLoad && row_index < params.batch) {
+        if (threadIdx.x < operating_n_rows * traits::kThreadsPerChannelToLoad && row_index < params.batch) {
             smem_save_index[threadIdx.x] = idx_load[row_threadBlock_level * traits::kThreadsPerChannelToLoad + threadIdx.x]; // row_shift_bytes
         }
 
-        if (threadIdx.x < last_rows_per_threadBlock && row_scale < params.batch) {
+        if (threadIdx.x < operating_n_rows && row_scale < params.batch) {
             smem_scale[threadIdx.x] = scales_load[row_scale];
         }
 
@@ -154,7 +165,7 @@ __global__ void higgs_dequantize_d4_n256_full_kernel(DequantizeFullParams params
         constexpr int kBytesPerThread = 8 / traits::kD; // sizeof word in shared memory = 8
         // kThreadsGroupSize = 8 / kBytesPerThread = 8 / (8 /  traits.kD) = traits.kD
         constexpr int kLookUpNThreadsPerRow = traits::kChannelSize / 8; // 8 = sizeof(float4) / sizeof(bf16)
-        int nLookUpsNeeded = kLookUpNThreadsPerRow * last_rows_per_threadBlock;
+        int nLookUpsNeeded = kLookUpNThreadsPerRow * operating_n_rows;
         int nLookUpIters = ceildiv(nLookUpsNeeded, traits::kNThreads);
         for (int j = 0; j < nLookUpIters; ++j) {
             int smem_save_index_shift = j * traits::kNThreads + threadIdx.x;
@@ -187,7 +198,6 @@ __global__ void higgs_dequantize_d4_n256_full_kernel(DequantizeFullParams params
 
                 hadamard_thread(dequantized);
                 hadamard_warp<traits::kLogNThreadsPerChannelInWarp>(dequantized);
-
                 if constexpr (traits::kNWarpsPerChannel > 1) {
                     exchange<traits::kNThreadsPerChannelHadamard, traits::kNWarpsPerChannel, true>(dequantized, smem_hadamard_exchange);
                     hadamard_warp<cilog2(traits::kNWarpsPerChannel)>(dequantized);
@@ -199,9 +209,9 @@ __global__ void higgs_dequantize_d4_n256_full_kernel(DequantizeFullParams params
                     dequantized[k] *= params.hadamard_scale;
                 }
  
-                assert(output_row_index < last_rows_per_threadBlock);
-                assert(i * gridDim.x * rows_per_threadBlock + blockIdx.x * last_rows_per_threadBlock + output_row_index < params.batch);
-                int64_t output_shift = (i * gridDim.x * rows_per_threadBlock + blockIdx.x * last_rows_per_threadBlock + output_row_index) * params.dequantized_stride / 16 + threadIdx.x % kLookUpNThreadsPerRow;
+                assert(output_row_index < operating_n_rows);
+                assert(row_threadBlock_level + output_row_index < params.batch);
+                int64_t output_shift = (row_threadBlock_level + output_row_index) * params.dequantized_stride / 16 + threadIdx.x % kLookUpNThreadsPerRow;
                 
                 __align__(16) __nv_bfloat16 add_values[8];
                 auto add_load = reinterpret_cast<float4*>(params.add_ptr);
@@ -209,9 +219,7 @@ __global__ void higgs_dequantize_d4_n256_full_kernel(DequantizeFullParams params
                 
                 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
-                    // if (k % 2 == 1) {
                     dequantized[k] += float(add_values[k]);
-                    // }
                 }
 
                 #pragma unroll
@@ -224,6 +232,7 @@ __global__ void higgs_dequantize_d4_n256_full_kernel(DequantizeFullParams params
                 dequantized_store[output_shift] = *reinterpret_cast<float4*>(dequantized_store_local);
             }
         }
+        __syncthreads();
     }
 }
 
@@ -234,6 +243,10 @@ void higgs_dequantize_d4_n256_full_launch(DequantizeFullParams &params, cudaStre
 
     int n_sms = 108 * 2;
     
+    int n_iters_full = params.batch / (n_sms * Ktraits::kMaxRowsPerThreadBlock);
+    int rows_per_threadBlock = (params.batch - n_iters_full * n_sms * Ktraits::kMaxRowsPerThreadBlock) / n_sms;
+    int extra_row = params.batch - n_iters_full * n_sms * Ktraits::kMaxRowsPerThreadBlock - rows_per_threadBlock * n_sms;
+    /*
     int rows_per_threadBlock = params.batch / n_sms;
     int n_iters;
     if (rows_per_threadBlock == 0) {
@@ -247,10 +260,11 @@ void higgs_dequantize_d4_n256_full_launch(DequantizeFullParams &params, cudaStre
             n_iters = params.batch / (rows_per_threadBlock * n_sms);
         }
     }
-    printf("rows_per_threadBlock, n_iters, batch - %d, %d, %d \n", rows_per_threadBlock, n_iters, params.batch);
+    */
+    // printf("rows_per_threadBlock, n_iters, batch - %d, %d, %d %d \n", params.batch, n_iters_full, rows_per_threadBlock, extra_row);
     auto kernel = &higgs_dequantize_d4_n256_full_kernel<Ktraits>;
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Ktraits::kSharedMemSize);
-    kernel<<<n_sms, Ktraits::kNThreads, Ktraits::kSharedMemSize, stream>>>(params, n_iters, rows_per_threadBlock);
+    kernel<<<n_sms, Ktraits::kNThreads, Ktraits::kSharedMemSize, stream>>>(params, n_iters_full, rows_per_threadBlock, extra_row);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
