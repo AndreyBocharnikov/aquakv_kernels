@@ -15,8 +15,8 @@ ext_modules.append(
         name="higgs_quantization_cuda",
         sources=[
             "csrc/higgs_quantizer.cpp",
-            # "csrc/higgs_quantizer_cuda.cu",
-            # "csrc/higgs_quantization_cuda.cu",
+            "csrc/higgs_quantizer_cuda.cu",
+            "csrc/higgs_quantization_cuda.cu",
             "csrc/higgs_dequantization_full.cu",
         ],
         extra_compile_args={
@@ -29,7 +29,8 @@ ext_modules.append(
                      "-U__CUDA_NO_BFLOAT162_OPERATORS__",
                      "-U__CUDA_NO_BFLOAT162_CONVERSIONS__",
                      "--expt-relaxed-constexpr",
-                     "--expt-extended-lambda"]
+                     "--expt-extended-lambda", 
+                     "-Xptxas=-v"]
                     #  '-G'] 
                     #  '-lineinfo'], # '-G' - debug ,  '-w' - ignore warnings, "-maxrregcount=32"
         },

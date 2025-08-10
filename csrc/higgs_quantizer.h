@@ -67,16 +67,18 @@ struct DequantizeParams {
 };
 
 struct DequantizeFullParams {
-    int batch;
+    int flatten_batch;
+    int n_tokens;
     int channel_size;
     int n, d;
     float hadamard_scale;
 
-    int64_t dequantized_stride;
+    int64_t out_token_stride;
+    int64_t out_batch_stride;
 
     void *__restrict__ idx_ptr;
     void *__restrict__ scales_ptr;
     void *__restrict__ lattice_ptr;
     void *__restrict__ add_ptr;
-    void *__restrict__ dequantized_ptr;
+    void *__restrict__ out_ptr;
 };
