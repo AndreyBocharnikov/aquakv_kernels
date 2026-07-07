@@ -40,38 +40,9 @@ struct higgs_dequantize_d4_n256_full_kernel_traits {
 };
 
 
-__forceinline__ __device__ void hadamard_thread(float dequantized[8]) {
-    #pragma unroll
-    for (int i = 0; i < 3; ++i) {
-        const int stride = 1 << i;
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int lo = j & (stride - 1);
-            const int idx = (j - lo) * 2 + lo;
-            #pragma unroll
-            const float a = dequantized[idx];
-            const float b = dequantized[idx + stride];
-            dequantized[idx] = a + b;
-            dequantized[idx + stride] = a - b;
-        }
-    }
-}
+// hadamard_thread now lives in higgs_quantizer.h as a template (N deduced from the array).
 
-template<int kLogNThreadsPerChannelInWarp> // 16 for channel_size = 128 in Qwen2.5-0.5B, 32 for everything else
-__forceinline__ __device__ void hadamard_warp(float dequantized[8]) {
-    constexpr int N = 1 << kLogNThreadsPerChannelInWarp;
-    int lane_id = threadIdx.x % N;
-    #pragma unroll
-    for (int step = 0; step < kLogNThreadsPerChannelInWarp; ++step) {
-        const int lane_mask = 1 << step;
-        const float sign = (lane_id & lane_mask) ? -1.f : 1.f;
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            float x_val_other = __shfl_xor_sync(__activemask(), dequantized[i], lane_mask);        
-            dequantized[i] = sign * dequantized[i] + x_val_other;
-        }
-    }
-}
+// hadamard_warp now lives in higgs_quantizer.h as a template (kNElems deduced from the array).
 
 template<int kNThreadsPerChannel, int kNWarpsPerChannel, bool Pre>
 inline __device__ void exchange(float dequantized[8], float2 *smem) {
