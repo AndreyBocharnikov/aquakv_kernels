@@ -45,9 +45,12 @@ __global__ void __launch_bounds__(kThreadsPerBlock) HeadsQuantizeKernel(
 
     // Unlike the score kernel, every lane of a warp reads the same lattice entry at the same
     // iteration of the argmin loop below, so the reads are smem broadcasts -- a single copy
-    // without swizzling is enough. Squared norms are precomputed once to halve the inner loop.
-    __shared__ LatticeVec lattice[kN];
-    __shared__ float latticeNormSq[kN];
+    // without swizzling is enough. Entries are stored pre-converted to float (bf16->float
+    // conversions in the hot loop saturate the integer ALU pipe otherwise), together with
+    // precomputed ||g||^2 / 2 so that the whole distance is one FMA chain.
+    using LatticeFloatVec = std::conditional_t<kD == 4, float4, float2>;
+    __shared__ LatticeFloatVec lattice[kN];
+    __shared__ float latticeNormHalf[kN];
 
     auto latticeLoad = reinterpret_cast<const float4*>(latticePtr);
     constexpr int kNLoadsForLattice = kD * kN * sizeof(nv_bfloat16) / sizeof(float4);
@@ -59,14 +62,15 @@ __global__ void __launch_bounds__(kThreadsPerBlock) HeadsQuantizeKernel(
         #pragma unroll
         for (int j = 0; j < kNLoadedValues; ++j) {
             LatticeVec latticeElement = latticeElems[j];
-            lattice[i * kNLoadedValues + j] = latticeElement;
             if constexpr (kD == 4) {
                 float2 lo = __bfloat1622float2(latticeElement.lo);
                 float2 hi = __bfloat1622float2(latticeElement.hi);
-                latticeNormSq[i * kNLoadedValues + j] = lo.x * lo.x + lo.y * lo.y + hi.x * hi.x + hi.y * hi.y;
+                lattice[i * kNLoadedValues + j] = {lo.x, lo.y, hi.x, hi.y};
+                latticeNormHalf[i * kNLoadedValues + j] = 0.5f * (lo.x * lo.x + lo.y * lo.y + hi.x * hi.x + hi.y * hi.y);
             } else {
                 float2 v = __bfloat1622float2(latticeElement);
-                latticeNormSq[i * kNLoadedValues + j] = v.x * v.x + v.y * v.y;
+                lattice[i * kNLoadedValues + j] = v;
+                latticeNormHalf[i * kNLoadedValues + j] = 0.5f * (v.x * v.x + v.y * v.y);
             }
         }
     }
@@ -115,44 +119,44 @@ __global__ void __launch_bounds__(kThreadsPerBlock) HeadsQuantizeKernel(
                 x[i] *= invScale;
             }
 
-            // all groups of the lane share one pass over the lattice
+            // All groups of the lane share one pass over the lattice. dist = ||g||^2 / 2 - <x, g>
+            // (a monotone rescale of the true distance) is a single FMA chain, and the candidate
+            // index k is packed into the low mantissa byte so the argmin is a plain fminf --
+            // no integer compare-selects in the hot loop. The packing perturbs dist by at most
+            // 256 ulps (~3e-5 relative), which only affects genuine near-ties.
             float best[kGroupsPerLane];
-            int bestIdx[kGroupsPerLane];
             #pragma unroll
             for (int g = 0; g < kGroupsPerLane; ++g) {
                 best[g] = INFINITY;
-                bestIdx[g] = 0;
             }
-            #pragma unroll 16
+            #pragma unroll 32
             for (int k = 0; k < kN; ++k) {
-                LatticeVec latticeValue = lattice[k];
-                float normValue = latticeNormSq[k];
+                LatticeFloatVec latticeValue = lattice[k];
+                float normHalf = latticeNormHalf[k];
                 #pragma unroll
                 for (int g = 0; g < kGroupsPerLane; ++g) {
-                    float dot;
+                    float dist;
                     if constexpr (kD == 4) {
-                        float2 latticeLo = __bfloat1622float2(latticeValue.lo);
-                        float2 latticeHi = __bfloat1622float2(latticeValue.hi);
-                        dot = x[0] * latticeLo.x + x[1] * latticeLo.y + x[2] * latticeHi.x + x[3] * latticeHi.y;
+                        dist = fmaf(-x[3], latticeValue.w,
+                               fmaf(-x[2], latticeValue.z,
+                               fmaf(-x[1], latticeValue.y,
+                               fmaf(-x[0], latticeValue.x, normHalf))));
                     } else {
-                        float2 v = __bfloat1622float2(latticeValue);
-                        dot = x[kD * g] * v.x + x[kD * g + 1] * v.y;
+                        dist = fmaf(-x[kD * g + 1], latticeValue.y,
+                               fmaf(-x[kD * g], latticeValue.x, normHalf));
                     }
-                    float dist = fmaf(-2.0f, dot, normValue); // ||x - g||^2 - ||x||^2
-                    if (dist < best[g]) {
-                        best[g] = dist;
-                        bestIdx[g] = k;
-                    }
+                    float candidate = __uint_as_float((__float_as_uint(dist) & 0xFFFFFF00u) | unsigned(k));
+                    best[g] = fminf(best[g], candidate);
                 }
             }
 
             if constexpr (kGroupsPerLane == 1) {
-                idxStore[row * kNCodesPerHead + laneId] = uint8_t(bestIdx[0]);
+                idxStore[row * kNCodesPerHead + laneId] = uint8_t(__float_as_uint(best[0]) & 0xFFu);
             } else {
                 uint8_t codes[kGroupsPerLane];
                 #pragma unroll
                 for (int g = 0; g < kGroupsPerLane; ++g) {
-                    codes[g] = uint8_t(bestIdx[g]);
+                    codes[g] = uint8_t(__float_as_uint(best[g]) & 0xFFu);
                 }
                 reinterpret_cast<uint16_t*>(idxStore + row * kNCodesPerHead)[laneId] = *reinterpret_cast<uint16_t*>(codes);
             }

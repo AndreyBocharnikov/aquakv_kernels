@@ -5,7 +5,7 @@ from fast_hadamard_transform import hadamard_transform
 import higgs_quantization as hq
 
 HEAD_DIM = 128
-KV_HEADS = [2, 4, 8]
+KV_HEADS = [2, 3, 4, 8]
 DS = [4, 2]                      # 2-bit ([256, 4]) and 4-bit ([256, 2]) grids
 LAYOUTS = [False, True]          # heads_first
 

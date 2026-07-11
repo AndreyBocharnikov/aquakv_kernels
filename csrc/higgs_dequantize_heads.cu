@@ -1,5 +1,6 @@
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -11,11 +12,14 @@
 // codes are [B, n_kv_heads, T, head_dim / 2] uint8, scales [B, n_kv_heads, T] float,
 // out [B, n_kv_heads, T, head_dim] bf16. No predictor add, just plain dequantization.
 //
-// Same warp-per-token enumeration through cumulativeLengthes as the quantize kernel: lane l
-// produces elements [4l, 4l + 4) of the head (code bytes 2l and 2l + 1), padding tokens are
-// never touched, lengths need no rounding on the python side.
-template <size_t kThreadsPerBlock>
-__global__ void __launch_bounds__(kThreadsPerBlock) HeadsDequantizeKernel(
+// Same warp-per-token enumeration through cumulativeLengthes as the quantize kernel, but a warp
+// dequantizes two heads of its token at a time: each half-warp owns one head vector, lane l
+// produces elements [8l, 8l + 8) of it (code bytes [4l, 4l + 4), one uint32 load). Compared to a
+// whole warp per head this halves the shuffle count per row, doubles the load/store widths and
+// amortizes the address math -- the kernel is instruction- rather than DRAM-bound. Padding
+// tokens are never touched, lengths need no rounding on the python side.
+template <size_t kThreadsPerBlock, int kLanesPerRow>
+__global__ void __launch_bounds__(kThreadsPerBlock, kLanesPerRow == 16 ? 4 : 2) HeadsDequantizeKernel(
     const void *__restrict__ idxPtr,
     const void *__restrict__ scalesPtr,
     void *__restrict__ outPtr,
@@ -26,11 +30,15 @@ __global__ void __launch_bounds__(kThreadsPerBlock) HeadsDequantizeKernel(
     size_t nKvHeads,
     float hadamard_scale
 ) {
+    static_assert(kLanesPerRow == 16 || kLanesPerRow == 8);
     constexpr int N = 256;
     constexpr int D = 2;
     constexpr int kHeadDim = 128;
-    constexpr int kNCodesPerHead = kHeadDim / D;         // 64
-    constexpr int kElemsPerLane = kHeadDim / kWarpSize;  // 4
+    constexpr int kNCodesPerHead = kHeadDim / D;              // 64
+    constexpr int kRowsPerWarp = kWarpSize / kLanesPerRow;    // heads of one token at a time
+    constexpr int kElemsPerLane = kHeadDim / kLanesPerRow;    // 8 or 16
+    constexpr int kCodesPerLane = kElemsPerLane / D;          // 4 or 8 -> one word load per lane
+    using CodeWord = std::conditional_t<kCodesPerLane == 4, uint32_t, uint64_t>;
 
     // Lattice lookups are data-dependent here (indexed by code bytes), so unlike the quantize
     // kernel bank conflicts are possible. One entry is a single 4-byte bank word, so with one
@@ -57,42 +65,61 @@ __global__ void __launch_bounds__(kThreadsPerBlock) HeadsDequantizeKernel(
     __syncthreads();
 
     const int laneId = threadIdx.x % kWarpSize;
+    const int laneInRow = laneId % kLanesPerRow;
+    const int rowInWarp = laneId / kLanesPerRow;
     const int globalWarpIdx = (blockIdx.x * kThreadsPerBlock + threadIdx.x) / kWarpSize;
     const int nWarps = gridDim.x * (kThreadsPerBlock / kWarpSize);
     const int totalTokens = cumulativeLengthes[batchSize];
 
-    auto idxLoad = reinterpret_cast<const uint16_t*>(idxPtr); // 2 code bytes per lane
+    auto idxLoad = reinterpret_cast<const CodeWord*>(idxPtr);
     auto scalesLoad = reinterpret_cast<const float*>(scalesPtr);
-    auto outStore = reinterpret_cast<bfloat4*>(outPtr);
+    auto outStore = reinterpret_cast<int4*>(outPtr);
+    constexpr int kInt4PerLane = kElemsPerLane * sizeof(nv_bfloat16) / sizeof(int4); // 1 or 2
 
     int batchHint = 0;
     for (int currentToken = globalWarpIdx; currentToken < totalTokens; currentToken += nWarps) {
         const int batchIdx = FindBatchIdxFromHint(cumulativeLengthes, batchSize, currentToken, batchHint);
         batchHint = batchIdx;
         const int tokenWithinSample = currentToken - cumulativeLengthes[batchIdx];
-        for (int head = 0; head < nKvHeads; ++head) {
+        for (int headPair = 0; headPair < ceildiv(nKvHeads, kRowsPerWarp); ++headPair) {
+            const int head = headPair * kRowsPerWarp + rowInWarp;
+            const bool headValid = head < nKvHeads; // odd n_kv tail: the upper half-warp idles
             const size_t row = (size_t(batchIdx) * nKvHeads + head) * T + tokenWithinSample;
 
-            uint16_t codes = idxLoad[row * (kNCodesPerHead / 2) + laneId];
-            const float mult = scalesLoad[row] * hadamard_scale;
+            CodeWord codes = 0;
+            float mult = 0.0f;
+            if (headValid) {
+                codes = idxLoad[row * (kNCodesPerHead / kCodesPerLane) + laneInRow];
+                mult = scalesLoad[row] * hadamard_scale;
+            }
 
             float x[kElemsPerLane];
-            float2 group0 = __bfloat1622float2(lattice[(codes & 0xff) * kLatticeCopies + laneId]);
-            float2 group1 = __bfloat1622float2(lattice[(codes >> 8) * kLatticeCopies + laneId]);
-            x[0] = group0.x; x[1] = group0.y; x[2] = group1.x; x[3] = group1.y;
+            #pragma unroll
+            for (int c = 0; c < kCodesPerLane; ++c) {
+                float2 v = __bfloat1622float2(lattice[unsigned((codes >> (8 * c)) & 0xFFu) * kLatticeCopies + laneId]);
+                x[2 * c] = v.x;
+                x[2 * c + 1] = v.y;
+            }
 
             hadamard_thread(x);
-            hadamard_warp<cilog2(kWarpSize)>(x);
+            hadamard_warp<cilog2(kLanesPerRow)>(x); // uses threadIdx.x % kLanesPerRow, stays within the row's lanes
 
-            bfloat4 result;
-            result.lo = __float22bfloat162_rn({x[0] * mult, x[1] * mult});
-            result.hi = __float22bfloat162_rn({x[2] * mult, x[3] * mult});
-            outStore[row * (kHeadDim / kElemsPerLane) + laneId] = result;
+            if (headValid) {
+                __align__(16) __nv_bfloat162 result[kElemsPerLane / 2];
+                #pragma unroll
+                for (int c = 0; c < kElemsPerLane / 2; ++c) {
+                    result[c] = __float22bfloat162_rn({x[2 * c] * mult, x[2 * c + 1] * mult});
+                }
+                #pragma unroll
+                for (int c = 0; c < kInt4PerLane; ++c) {
+                    outStore[row * (kHeadDim * sizeof(nv_bfloat16) / sizeof(int4)) + laneInRow * kInt4PerLane + c] = reinterpret_cast<int4*>(result)[c];
+                }
+            }
         }
     }
 }
 
-template <size_t kThreadsPerBlock>
+template <size_t kThreadsPerBlock, int kLanesPerRow>
 void HeadsDequantizeImpl(
     at::Tensor &idx,
     at::Tensor &scales,
@@ -103,7 +130,7 @@ void HeadsDequantizeImpl(
 ) {
     at::cuda::CUDAGuard device_guard{(char)idx.get_device()};
 
-    auto* kernelInstance = HeadsDequantizeKernel<kThreadsPerBlock>;
+    auto* kernelInstance = HeadsDequantizeKernel<kThreadsPerBlock, kLanesPerRow>;
     int numBlocks = 0;
     cudaOccupancyMaxActiveBlocksPerMultiprocessor(&numBlocks, kernelInstance, kThreadsPerBlock, 0);
 
@@ -137,5 +164,11 @@ void HeadsDequantize(
     at::Tensor &out,
     float hadamard_scale
 ) {
-    HeadsDequantizeImpl<512>(idx, scales, cum_lengths, lattice, out, hadamard_scale);
+    // 8 lanes per row (4 heads per warp iteration) amortizes shuffles/loop overhead best, but
+    // would idle half the warp when the token has fewer than 4 heads to process
+    if (idx.size(1) % 4 == 0) {
+        HeadsDequantizeImpl<512, 8>(idx, scales, cum_lengths, lattice, out, hadamard_scale);
+    } else {
+        HeadsDequantizeImpl<512, 16>(idx, scales, cum_lengths, lattice, out, hadamard_scale);
+    }
 }

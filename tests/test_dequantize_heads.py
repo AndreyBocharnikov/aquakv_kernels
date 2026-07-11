@@ -13,7 +13,7 @@ import higgs_quantization as hq
 D = 2
 HEAD_DIM = 128
 NCODES = HEAD_DIM // D  # 64 codes per head
-KV_HEADS = [2, 4, 8]
+KV_HEADS = [2, 3, 4, 8]  # 3 exercises the odd-n_kv tail (half-warp idles on the last head)
 HADAMARD_SCALE = 1.0 / HEAD_DIM
 
 GRID_PATH = "/home/aabocharnikov/src/ShadowKV/opencompass/opencompass/grids/EDEN2-256.pt"
