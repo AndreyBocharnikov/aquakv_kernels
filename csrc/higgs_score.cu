@@ -79,7 +79,6 @@ __global__ void __launch_bounds__(kThreadsPerBlock) LandmarksScoreKernel(
     int warpIdx = threadIdx.x / kWarpSize;
     int firstTokenByWarp = blockIdx.x * kNTokesPerBlock + warpIdx * kNTokensPerWarp;
     int batchHint = 0;
-    int cachedBatchIdx = -1;
     constexpr int landmarksTokenStride = kNumKVHeads * kNBytesPerHead / sizeof(int4); // codes are head_dim/d bytes per head
     int landmarksBatchStride = T * landmarksTokenStride;
     constexpr int scalesTokenStride = kNumKVHeads;
@@ -94,9 +93,6 @@ __global__ void __launch_bounds__(kThreadsPerBlock) LandmarksScoreKernel(
 	// проверить это можно видимо по макс длине последовательности
 	const int batchIdx = FindBatchIdxFromHint(cumulativeLengthes, batchSize, currentToken, batchHint);
 	batchHint = batchIdx;
-	if (batchIdx != cachedBatchIdx) {
-	    
-	}
 	int tokenNumberWithinSample = currentToken - cumulativeLengthes[batchIdx];
 	int tokenNumberWithinWarp = threadIdx.x % warpSize / kNThreadsPerToken;
 	int shiftWithinToken = threadIdx.x % warpSize % kNThreadsPerToken;
