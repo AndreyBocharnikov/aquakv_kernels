@@ -27,6 +27,79 @@ def higgs_dequantize_full(quantized: QuantizedTensor, grid: torch.Tensor, add_pr
         hadamard_scale
     )
 
+def _cum_lengths(lengths: torch.Tensor, device) -> torch.Tensor:
+    lengths = lengths.to(torch.int64)
+    cum_lengths = torch.zeros(lengths.shape[0] + 1, dtype=torch.int32, device=device)
+    cum_lengths[1:] = torch.cumsum(lengths, 0).to(torch.int32)
+    return cum_lengths
+
+
+def higgs_quantize_heads(
+        x: torch.Tensor,
+        lengths: torch.Tensor,
+        grid: torch.Tensor,
+        out: tp.Optional[QuantizedTensor] = None,
+        heads_first: bool = False
+) -> QuantizedTensor:
+    # x: [B, padded_T, n_kv_heads, head_dim] bf16 keys ([B, n_kv_heads, padded_T, head_dim] if heads_first).
+    # `grid`: [256, 4] for 2-bit or [256, 2] for 4-bit quantization.
+    # `lengths`: [B] int, the true (unrounded) number of tokens per sample; padding tokens are
+    # skipped, their idx/scales are left untouched. A warp owns a whole token in this kernel,
+    # so lengths need no rounding here (unlike higgs_score).
+    # Returns codes [..., head_dim // d] uint8 and per-head norms [...] float32 with the same
+    # first 3 dims as x -- with heads_first=False that is exactly the landmarks format
+    # higgs_score consumes, with heads_first=True the format higgs_dequantize_heads consumes.
+    d = grid.shape[1]
+    cum_lengths = _cum_lengths(lengths, x.device)
+
+    if out is None:
+        out = QuantizedTensor(
+            idx=torch.empty(*x.shape[:3], x.shape[3] // d, dtype=torch.uint8, device=x.device),
+            scales=torch.empty(x.shape[:3], dtype=torch.float32, device=x.device),
+        )
+
+    higgs_quantization_cuda.higgs_quantize_heads(
+        x,
+        cum_lengths,
+        grid,
+        out.idx,
+        out.scales,
+        heads_first
+    )
+
+    return out
+
+
+def higgs_dequantize_heads(
+        quantized: QuantizedTensor,
+        lengths: torch.Tensor,
+        grid: torch.Tensor,
+        hadamard_scale: float,
+        out: tp.Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    # Inverse of higgs_quantize_heads(..., heads_first=True) with a [256, 2] (4-bit) grid:
+    # codes [B, n_kv_heads, padded_T, head_dim // 2] + scales [B, n_kv_heads, padded_T]
+    # -> [B, n_kv_heads, padded_T, head_dim] bf16. hadamard_scale should be 1 / head_dim.
+    # Padding tokens (t >= lengths[b]) are skipped, out is left untouched there.
+    d = grid.shape[1]
+    cum_lengths = _cum_lengths(lengths, quantized.idx.device)
+
+    if out is None:
+        out = torch.empty(*quantized.idx.shape[:3], quantized.idx.shape[3] * d,
+                          dtype=torch.bfloat16, device=quantized.idx.device)
+
+    higgs_quantization_cuda.higgs_dequantize_heads(
+        quantized.idx,
+        quantized.scales,
+        cum_lengths,
+        grid,
+        out,
+        hadamard_scale
+    )
+
+    return out
+
+
 def higgs_score(
         landmarks: QuantizedTensor,
         lengths: torch.Tensor,

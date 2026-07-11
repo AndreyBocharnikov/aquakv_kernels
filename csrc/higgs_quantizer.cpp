@@ -9,6 +9,8 @@ void higgs_quantize_d4_n256_cuda(QuantizeParams &params, cudaStream_t stream);
 void higgs_dequantize_d4_n256_cuda(DequantizeParams &params, cudaStream_t stream, int channel_size);
 void higgs_dequantize_d4_n256_full_cuda(DequantizeFullParams &params, cudaStream_t stream);
 void LandmarksScore(at::Tensor &landmarks, at::Tensor &scales, at::Tensor &cum_lengths, at::Tensor &lattice, at::Tensor &query, at::Tensor &out, float hadamard_scale);
+void HeadsQuantize(at::Tensor &x, at::Tensor &cum_lengths, at::Tensor &lattice, at::Tensor &idx, at::Tensor &scales, bool heads_first);
+void HeadsDequantize(at::Tensor &idx, at::Tensor &scales, at::Tensor &cum_lengths, at::Tensor &lattice, at::Tensor &out, float hadamard_scale);
 
 void set_quantize_params(
     QuantizeParams &params,
@@ -354,9 +356,154 @@ void higgs_score_d4_n256(
     LandmarksScore(landmarks, scales, cum_lengths, lattice, query, out, hadamard_scale);
 }
 
+void higgs_quantize_heads(
+	at::Tensor &x, // [batch, padded_T, n_kv_heads, head_dim], or [batch, n_kv_heads, padded_T, head_dim] if heads_first
+	at::Tensor &cum_lengths, // [batch + 1] int32 prefix sums of the true lengths
+	at::Tensor &lattice, // [256, 4] (2 bit) or [256, 2] (4 bit)
+	at::Tensor &idx, // codes (out), same first 3 dims as x, last dim head_dim // d
+	at::Tensor &scales, // float norms (out), same first 3 dims as x
+	bool heads_first
+    ) {
+    at::ScalarType x_type = x.scalar_type();
+    at::ScalarType cum_lengths_type = cum_lengths.scalar_type();
+    at::ScalarType lattice_type = lattice.scalar_type();
+    at::ScalarType idx_type = idx.scalar_type();
+    at::ScalarType scales_type = scales.scalar_type();
+
+    TORCH_CHECK(x_type == at::ScalarType::BFloat16);
+    TORCH_CHECK(cum_lengths_type == at::ScalarType::Int);
+    TORCH_CHECK(lattice_type == at::ScalarType::BFloat16);
+    TORCH_CHECK(idx_type == at::ScalarType::Byte);
+    TORCH_CHECK(scales_type == at::ScalarType::Float);
+
+    TORCH_CHECK(x.is_cuda());
+    TORCH_CHECK(cum_lengths.is_cuda());
+    TORCH_CHECK(lattice.is_cuda());
+    TORCH_CHECK(idx.is_cuda());
+    TORCH_CHECK(scales.is_cuda());
+
+    int device_index = x.get_device();
+    at::Device device = x.device();
+    TORCH_CHECK(device_index == cum_lengths.get_device());
+    TORCH_CHECK(device_index == lattice.get_device());
+    TORCH_CHECK(device_index == idx.get_device());
+    TORCH_CHECK(device_index == scales.get_device());
+    TORCH_CHECK(device == cum_lengths.device());
+    TORCH_CHECK(device == lattice.device());
+    TORCH_CHECK(device == idx.device());
+    TORCH_CHECK(device == scales.device());
+
+    TORCH_CHECK(x.ndimension() == 4, "x must be 4D, got ", x.ndimension(), "D");
+    TORCH_CHECK(cum_lengths.ndimension() == 1);
+    TORCH_CHECK(lattice.ndimension() == 2);
+    TORCH_CHECK(idx.ndimension() == 4, "idx must be 4D, got ", idx.ndimension(), "D");
+    TORCH_CHECK(scales.ndimension() == 3, "scales must be 3D, got ", scales.ndimension(), "D");
+
+    constexpr int kHeadDim = 128;
+
+    // x: [b, t, n_kv_head, head_dim] (or [b, n_kv_head, t, head_dim] if heads_first),
+    // strides are recomputed in the kernel
+    int b = x.size(0);
+    int head_dim = x.size(3);
+    TORCH_CHECK(head_dim == kHeadDim, "only head_dim = ", kHeadDim, " is supported, got ", head_dim);
+    TORCH_CHECK(x.is_contiguous());
+
+    // cum_lengths: [b + 1] int32 prefix sums (kernel reads cum_lengths[b])
+    TORCH_CHECK(cum_lengths.size(0) == b + 1, "cum_lengths.size(0) (", cum_lengths.size(0), ") != b + 1 (", b + 1, ")");
+    TORCH_CHECK(cum_lengths.is_contiguous());
+
+    // lattice: [256, 4] or [256, 2]
+    int d = lattice.size(1);
+    TORCH_CHECK(lattice.size(0) == 256, "lattice.size(0) must be 256, got ", lattice.size(0));
+    TORCH_CHECK(d == 4 || d == 2, "lattice.size(1) must be 4 or 2, got ", d);
+    TORCH_CHECK(lattice.is_contiguous());
+
+    // idx: codes, same layout as x with head_dim / d last dim
+    for (int i = 0; i < 3; ++i) {
+        TORCH_CHECK(idx.size(i) == x.size(i), "idx.size(", i, ") (", idx.size(i), ") != x.size(", i, ") (", x.size(i), ")");
+        TORCH_CHECK(scales.size(i) == x.size(i), "scales.size(", i, ") (", scales.size(i), ") != x.size(", i, ") (", x.size(i), ")");
+    }
+    TORCH_CHECK(idx.size(3) == head_dim / d, "idx.size(3) (", idx.size(3), ") != head_dim / d (", head_dim / d, ")");
+    TORCH_CHECK(idx.is_contiguous());
+    TORCH_CHECK(scales.is_contiguous());
+
+    HeadsQuantize(x, cum_lengths, lattice, idx, scales, heads_first);
+}
+
+void higgs_dequantize_heads(
+	at::Tensor &idx, // [batch, n_kv_heads, padded_T, head_dim // 2] codes
+	at::Tensor &scales, // [batch, n_kv_heads, padded_T] float norms
+	at::Tensor &cum_lengths, // [batch + 1] int32 prefix sums of the true lengths
+	at::Tensor &lattice, // [256, 2] (4 bit)
+	at::Tensor &out, // [batch, n_kv_heads, padded_T, head_dim] dequantized keys (out)
+	float hadamard_scale
+    ) {
+    at::ScalarType idx_type = idx.scalar_type();
+    at::ScalarType scales_type = scales.scalar_type();
+    at::ScalarType cum_lengths_type = cum_lengths.scalar_type();
+    at::ScalarType lattice_type = lattice.scalar_type();
+    at::ScalarType out_type = out.scalar_type();
+
+    TORCH_CHECK(idx_type == at::ScalarType::Byte);
+    TORCH_CHECK(scales_type == at::ScalarType::Float);
+    TORCH_CHECK(cum_lengths_type == at::ScalarType::Int);
+    TORCH_CHECK(lattice_type == at::ScalarType::BFloat16);
+    TORCH_CHECK(out_type == at::ScalarType::BFloat16);
+
+    TORCH_CHECK(idx.is_cuda());
+    TORCH_CHECK(scales.is_cuda());
+    TORCH_CHECK(cum_lengths.is_cuda());
+    TORCH_CHECK(lattice.is_cuda());
+    TORCH_CHECK(out.is_cuda());
+
+    int device_index = idx.get_device();
+    at::Device device = idx.device();
+    TORCH_CHECK(device_index == scales.get_device());
+    TORCH_CHECK(device_index == cum_lengths.get_device());
+    TORCH_CHECK(device_index == lattice.get_device());
+    TORCH_CHECK(device_index == out.get_device());
+    TORCH_CHECK(device == scales.device());
+    TORCH_CHECK(device == cum_lengths.device());
+    TORCH_CHECK(device == lattice.device());
+    TORCH_CHECK(device == out.device());
+
+    TORCH_CHECK(idx.ndimension() == 4, "idx must be 4D, got ", idx.ndimension(), "D");
+    TORCH_CHECK(scales.ndimension() == 3, "scales must be 3D, got ", scales.ndimension(), "D");
+    TORCH_CHECK(cum_lengths.ndimension() == 1);
+    TORCH_CHECK(lattice.ndimension() == 2);
+    TORCH_CHECK(out.ndimension() == 4, "out must be 4D, got ", out.ndimension(), "D");
+
+    constexpr int kD = 2;
+    constexpr int kHeadDim = 128;
+
+    int b = idx.size(0);
+    TORCH_CHECK(idx.size(3) == kHeadDim / kD, "idx.size(3) (", idx.size(3), ") != head_dim / d (", kHeadDim / kD, ")");
+    TORCH_CHECK(out.size(3) == kHeadDim, "out.size(3) (", out.size(3), ") != head_dim (", kHeadDim, ")");
+    for (int i = 0; i < 3; ++i) {
+        TORCH_CHECK(scales.size(i) == idx.size(i), "scales.size(", i, ") (", scales.size(i), ") != idx.size(", i, ") (", idx.size(i), ")");
+        TORCH_CHECK(out.size(i) == idx.size(i), "out.size(", i, ") (", out.size(i), ") != idx.size(", i, ") (", idx.size(i), ")");
+    }
+    TORCH_CHECK(idx.is_contiguous());
+    TORCH_CHECK(scales.is_contiguous());
+    TORCH_CHECK(out.is_contiguous());
+
+    // cum_lengths: [b + 1] int32 prefix sums (kernel reads cum_lengths[b])
+    TORCH_CHECK(cum_lengths.size(0) == b + 1, "cum_lengths.size(0) (", cum_lengths.size(0), ") != b + 1 (", b + 1, ")");
+    TORCH_CHECK(cum_lengths.is_contiguous());
+
+    // lattice: [256, 2]
+    TORCH_CHECK(lattice.size(0) == 256, "lattice.size(0) must be 256, got ", lattice.size(0));
+    TORCH_CHECK(lattice.size(1) == kD, "lattice.size(1) must be ", kD, ", got ", lattice.size(1));
+    TORCH_CHECK(lattice.is_contiguous());
+
+    HeadsDequantize(idx, scales, cum_lengths, lattice, out, hadamard_scale);
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("higgs_quantize", &higgs_quantize_d4_n256, "quantization");
     m.def("higgs_dequantize", &higgs_dequantize_d4_n256, "dequantization");
     m.def("higgs_dequantize_full", &higgs_dequantize_full, "full_dequantization");
     m.def("higgs_score", &higgs_score_d4_n256, "landmark scoring");
+    m.def("higgs_quantize_heads", &higgs_quantize_heads, "per-head quantization (hadamard size = head_dim)");
+    m.def("higgs_dequantize_heads", &higgs_dequantize_heads, "per-head dequantization (hadamard size = head_dim), inverse of higgs_quantize_heads");
 }
