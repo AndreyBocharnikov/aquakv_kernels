@@ -98,12 +98,17 @@ Output:
 
 - dequantized keys: torch.Tensor, dtype = torch.bfloat16, shape = `[B, n_kv_heads, T, 128]`
 
-### `higgs_score(landmarks, lengths, grid, query, hadamard_scale, out=None) -> Tensor`
+### `higgs_score(landmarks, lengths, grid, query, hadamard_scale, block_indices=None, out=None) -> Tensor`
 
 Fused dequantization + attention-style scoring: for every (token, kv head) it dequantizes the
 key head (grid lookup, scale, inverse Hadamard with `hadamard_scale = 1 / 128`) and returns the
 **maximum dot product over the GQA group** of query heads mapped to that kv head:
-`out[b, t, h] = max_g <key[b, t, h], query[b, h * G + g]>` with `G = n_q_heads // n_kv_heads`.
+`out[b, t, h] = max_g <key[block_indices[b], t, h], query[b, h * G + g]>` with
+`G = n_q_heads // n_kv_heads`.
+
+The landmarks hold the whole kv cache (`kv_cache_size` entries) while the query batch `B` can be
+smaller: query `b` scores the tokens of kv-cache entry `block_indices[b]` (repeats allowed;
+defaults to the identity mapping).
 
 Supports only the 2-bit `[256, 4]` grid and only tokens-major landmarks (i.e. the default
 output of `higgs_quantize_heads`). Supported head counts: `n_kv_heads` in {2, 4, 8},
@@ -111,13 +116,15 @@ output of `higgs_quantize_heads`). Supported head counts: `n_kv_heads` in {2, 4,
 
 Inputs:
 
-- `landmarks.idx`: torch.Tensor, dtype = torch.uint8, shape = `[B, T, n_kv_heads, 32]`
-- `landmarks.scales`: torch.Tensor, dtype = torch.float32, shape = `[B, T, n_kv_heads]`
-- `lengths`: torch.Tensor, dtype = int, shape = `[B]` — number of tokens per sample
+- `landmarks.idx`: torch.Tensor, dtype = torch.uint8, shape = `[kv_cache_size, T, n_kv_heads, 32]`
+- `landmarks.scales`: torch.Tensor, dtype = torch.float32, shape = `[kv_cache_size, T, n_kv_heads]`
+- `lengths`: torch.Tensor, dtype = int, shape = `[B]` — number of tokens to score for each query
 - `grid`: torch.Tensor, dtype = torch.bfloat16, shape = `[256, 4]`
 - `query`: torch.Tensor, dtype = torch.bfloat16, shape = `[B, n_q_heads, 128]`
   (a `[B, 1, n_q_heads, 128]` is squeezed)
 - `hadamard_scale`: float, `1 / 128`
+- `block_indices` (optional): torch.Tensor, dtype = int, shape = `[B]` — kv-cache entry scored
+  by each query; defaults to the identity mapping
 - `out` (optional): preallocated torch.Tensor to write into, shape as below
 
 Output:

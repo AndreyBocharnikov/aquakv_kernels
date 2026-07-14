@@ -88,10 +88,11 @@ __global__ void __launch_bounds__(kThreadsPerBlock) LandmarksScoreKernel(
     void *__restrict__ scalesPtr,
     const float *__restrict__ queryPtr,  // hadamard-transformed, hadamard_scale folded in: [batch, n_q, 128] fp32 contiguous
     void *__restrict__ scoresPtr,
-    size_t batchSize,
+    size_t batchSize,                    // number of queries; landmarks/scales can hold more entries
     size_t T,
     size_t scoresBatchStride,
     int *__restrict__ cumulativeLengthes,
+    const int *__restrict__ blockIndices, // [batchSize]: kv-cache entry scored by each query
     void *__restrict__ lattice_ptr
 ) {
     constexpr int N = 256;
@@ -162,18 +163,21 @@ __global__ void __launch_bounds__(kThreadsPerBlock) LandmarksScoreKernel(
     for (int currentToken = firstTokenByWarp; currentToken < totalTokens; currentToken += gridDim.x * kNTokesPerBlock) {
 	const int batchIdx = FindBatchIdxFromHint(cumulativeLengthes, batchSize, currentToken, batchHint);
 	batchHint = batchIdx;
+	// batchIdx indexes queries/scores/lengths; the landmarks and scales of the kv-cache entry
+	// this query attends to live at blockIndices[batchIdx]
+	const int kvCacheIdx = blockIndices[batchIdx];
 	int tokenNumberWithinSample = currentToken - cumulativeLengthes[batchIdx];
 	int tokenNumberWithinWarp = lane_id / kNThreadsPerToken;
 	int shiftWithinToken = lane_id % kNThreadsPerToken;
 	// инвариант -- варп грузит те токены которые обрабатывает. И все они принадлежат одному примеру батча.
 	if (tokenNumberWithinSample + tokenNumberWithinWarp < T) {
-	    int shift = batchIdx * landmarksBatchStride + (tokenNumberWithinSample + tokenNumberWithinWarp) * landmarksTokenStride + shiftWithinToken;
+	    int shift = kvCacheIdx * landmarksBatchStride + (tokenNumberWithinSample + tokenNumberWithinWarp) * landmarksTokenStride + shiftWithinToken;
 	    quantizedBytes[threadIdx.x] = landmarksLoad[shift];
 	}
 	if (lane_id < kNTokensPerWarp) {
 	    int scaleToLoad = tokenNumberWithinSample + lane_id;
 	    if (scaleToLoad < T) {
-		const float* src = scalesLoad + batchIdx * scalesBatchStride + scaleToLoad * scalesTokenStride;
+		const float* src = scalesLoad + kvCacheIdx * scalesBatchStride + scaleToLoad * scalesTokenStride;
 		float* dst = &scales[(warpIdx * kNTokensPerWarp + lane_id) * kNumKVHeads];
 		#pragma unroll
 		for (int c = 0; c < kScaleVecsPerTok; ++c) {
@@ -258,6 +262,7 @@ void LandmarksScoreImpl(
     at::Tensor &landmarks,
     at::Tensor &scales,
     at::Tensor &cum_lengths,
+    at::Tensor &block_indices,
     at::Tensor &lattice,
     at::Tensor &query,
     at::Tensor &out,
@@ -306,10 +311,11 @@ void LandmarksScoreImpl(
 		scales.data_ptr(),
 		reinterpret_cast<const float*>(query_transformed.data_ptr()),
 		out.data_ptr(),
-		static_cast<size_t>(landmarks.size(0)),   // batchSize
+		static_cast<size_t>(query.size(0)),       // batchSize (number of queries)
 		static_cast<size_t>(landmarks.size(1)),   // T (padded seq len)
 		static_cast<size_t>(out.stride(0)),       // scoresBatchStride
 		reinterpret_cast<int*>(cum_lengths.data_ptr()),  // cumulativeLengthes (int32)
+		reinterpret_cast<const int*>(block_indices.data_ptr()), // blockIndices (int32)
 		lattice.data_ptr()
 	    );
 	},
@@ -325,10 +331,11 @@ void LandmarksScore(
     at::Tensor &landmarks,
     at::Tensor &scales,
     at::Tensor &cum_lengths,
+    at::Tensor &block_indices,
     at::Tensor &lattice,
     at::Tensor &query,
     at::Tensor &out,
     float hadamard_scale
 ) {
-    LandmarksScoreImpl<512, 16>(landmarks, scales, cum_lengths, lattice, query, out, hadamard_scale);
+    LandmarksScoreImpl<512, 16>(landmarks, scales, cum_lengths, block_indices, lattice, query, out, hadamard_scale);
 }

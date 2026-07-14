@@ -5,8 +5,9 @@ from fast_hadamard_transform import hadamard_transform
 import higgs_quantization as hq
 
 # End-to-end: quantize keys with higgs_quantize_heads (2-bit grid, tokens-major landmarks
-# format), score them with higgs_score, compare against a dequantize -> hadamard -> GQA-max-dot
-# float reference. Verifies the two kernels agree on the codes/scales/layout contract.
+# format), score them with higgs_score through a block_indices query -> kv-cache-entry mapping,
+# compare against a dequantize -> hadamard -> GQA-max-dot float reference. Verifies the two
+# kernels agree on the codes/scales/layout contract.
 
 D = 4
 HEAD_DIM = 128
@@ -23,32 +24,49 @@ def run_stress(n_iters, seed, max_len=8192, spot=16):
     rng = random.Random(seed)
     fails = 0
     for it in range(n_iters):
-        B = rng.randint(1, 8)
         n_kv, n_q = rng.choice(CONFIGS)
         G = n_q // n_kv
-        lengths = [rng.randint(1, max_len) for _ in range(B)]
-        T = max(lengths)
-        keys = torch.randn(B, T, n_kv, HEAD_DIM, dtype=torch.bfloat16, device=dev, generator=gen)
-        lengths_t = torch.tensor(lengths, dtype=torch.int32, device=dev)
+        # the kv cache holds kv_cache_B entries with their own lengths; the query batch B maps
+        # into it through block_indices (identity via the wrapper default every 4th iteration)
+        kv_cache_B = rng.randint(1, 8)
+        cache_lengths = [rng.randint(1, max_len) for _ in range(kv_cache_B)]
+        T = max(cache_lengths)
+        keys = torch.randn(kv_cache_B, T, n_kv, HEAD_DIM, dtype=torch.bfloat16, device=dev, generator=gen)
+        cache_lengths_t = torch.tensor(cache_lengths, dtype=torch.int32, device=dev)
 
-        landmarks = hq.higgs_quantize_heads(keys, lengths_t, grid)
+        landmarks = hq.higgs_quantize_heads(keys, cache_lengths_t, grid)
+
+        if it % 4 == 0:
+            B = kv_cache_B
+            block_indices = list(range(kv_cache_B))
+            block_indices_t = None
+        else:
+            B = rng.randint(1, 10)
+            block_indices = [rng.randrange(kv_cache_B) for _ in range(B)]
+            block_indices_t = torch.tensor(block_indices, dtype=torch.int32, device=dev)
+        # each query scores all valid tokens of its cache entry (landmarks beyond are garbage)
+        lengths = [cache_lengths[block_indices[b]] for b in range(B)]
+        lengths_t = torch.tensor(lengths, dtype=torch.int32, device=dev)
 
         query = torch.randn(B, n_q, HEAD_DIM, dtype=torch.bfloat16, device=dev, generator=gen)
         out = torch.full((B, T, n_kv), float("nan"), dtype=torch.bfloat16, device=dev)
-        hq.higgs_score(landmarks, lengths_t, grid, query, HADAMARD_SCALE, out)
+        hq.higgs_score(landmarks, lengths_t, grid, query, HADAMARD_SCALE,
+                       block_indices=block_indices_t, out=out)
         torch.cuda.synchronize()
 
         for _ in range(spot):                              # spot-check random real tokens
             b = rng.randrange(B); t = rng.randrange(lengths[b])
-            key = grid.float()[landmarks.idx[b, t].long()].reshape(n_kv, HEAD_DIM)
-            key = key * landmarks.scales[b, t].unsqueeze(-1)
+            kv = block_indices[b]
+            key = grid.float()[landmarks.idx[kv, t].long()].reshape(n_kv, HEAD_DIM)
+            key = key * landmarks.scales[kv, t].unsqueeze(-1)
             key = hadamard_transform(key, scale=HADAMARD_SCALE)
             q = query[b].float().reshape(n_kv, G, HEAD_DIM)
             ref = torch.einsum("kd,kgd->kg", key, q).max(dim=-1).values   # [n_kv]
             got = out[b, t].float()
             if torch.isnan(got).any() or not torch.allclose(got, ref, rtol=5e-2, atol=5e-2):
                 fails += 1
-                print(f"FAIL it={it} B={B} n_kv={n_kv} n_q={n_q} len={lengths[b]} (b={b},t={t}) "
+                print(f"FAIL it={it} kv_cache_B={kv_cache_B} B={B} n_kv={n_kv} n_q={n_q} "
+                      f"len={lengths[b]} (b={b},kv={kv},t={t}) "
                       f"got={got.tolist()} ref={ref.tolist()}")
                 break
         if (it + 1) % 20 == 0:

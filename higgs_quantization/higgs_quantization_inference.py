@@ -106,30 +106,43 @@ def higgs_score(
         grid: torch.Tensor,
         query: torch.Tensor,
         hadamard_scale: float,
+        block_indices: tp.Optional[torch.Tensor] = None,
         out: tp.Optional[torch.Tensor] = None
 ) -> torch.Tensor:
-    # `lengths`: [B] int, the true (unrounded) number of tokens per sample.
-    # The kernel needs each sample's flattened range to be a multiple of tokens-per-warp
-    # (so a warp never straddles a sample boundary), so we round up here and pass the cumsum.
+    # landmarks hold the whole kv cache ([kv_cache_size, T, n_kv_heads, ...]); the query batch B
+    # can be smaller. `block_indices`: [B] int, query i scores the tokens of kv-cache entry
+    # block_indices[i] (defaults to the identity mapping). `lengths`: [B] int, the true
+    # (unrounded) number of tokens to score for each query, i.e. the current length of its
+    # cache entry. The kernel needs each query's flattened token range to be a multiple of
+    # tokens-per-warp (so a warp never straddles a query boundary), so we round up here and
+    # pass the cumsum.
     if query.ndim == 4:
         assert query.shape[1] == 1
         query = query.squeeze(1)
 
+    batch_size = query.shape[0]
     n_kv_heads = landmarks.idx.shape[2]
     # tokens-per-warp = (32 lanes * 16 bytes) / (n_kv_heads * head_dim/d bytes);  head_dim=128, d=4 -> 16 // n_kv
     tokens_per_warp = 16 // n_kv_heads
     lengths = lengths.to(torch.int64)
     rounded = ((lengths + tokens_per_warp - 1) // tokens_per_warp) * tokens_per_warp
-    cum_lengths = torch.zeros(lengths.shape[0] + 1, dtype=torch.int32, device=landmarks.idx.device)
+    cum_lengths = torch.zeros(batch_size + 1, dtype=torch.int32, device=landmarks.idx.device)
     cum_lengths[1:] = torch.cumsum(rounded, 0).to(torch.int32)
 
+    if block_indices is None:
+        block_indices = torch.arange(batch_size, dtype=torch.int32, device=landmarks.idx.device)
+    else:
+        block_indices = block_indices.to(torch.int32)
+
     if out is None:
-        out = torch.empty(landmarks.idx.shape[:3], dtype=query.dtype, device=query.device)  # [B, T, n_kv_head] scores
+        out = torch.empty(batch_size, landmarks.idx.shape[1], n_kv_heads,
+                          dtype=query.dtype, device=query.device)  # [B, T, n_kv_head] scores
 
     higgs_quantization_cuda.higgs_score(
         landmarks.idx,
         landmarks.scales,
         cum_lengths,
+        block_indices,
         grid,
         query,
         out,
