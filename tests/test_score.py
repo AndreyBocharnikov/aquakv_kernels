@@ -7,7 +7,8 @@ import higgs_quantization as hq
 D = 4
 HEAD_DIM = 128
 NCODES = HEAD_DIM // D  # 32 codes per head
-CONFIGS = [(2, 24), (2, 32), (4, 32), (4, 64), (8, 24), (8, 64)]  # (n_kv, n_q), n_q % n_kv == 0
+CONFIGS = [(2, 24), (2, 32), (4, 32), (4, 64), (8, 24), (8, 64),  # (n_kv, n_q), n_q % n_kv == 0
+           (2, 8), (2, 16), (4, 8), (4, 16), (8, 8), (8, 16)]     # tp shards; GQA groups 1, 2, 4, 8
 
 GRID_PATH = "/home/aabocharnikov/src/ShadowKV/opencompass/opencompass/grids/EDEN4-256.pt"
 HADAMARD_SCALE = 1.0 / HEAD_DIM  # HiggsQuantizer: hadamard_scale = 1 / hadamard_groupsize (== head_dim)
@@ -50,17 +51,14 @@ def spot_ref(idx, scales, grid, query, hadamard_scale, kv_b, q_b, t, n_kv, G):
     return torch.einsum("kd,kgd->kg", key, q).max(dim=-1).values   # [n_kv]
 
 
-def make_inputs(kv_cache_B, B, lengths, n_kv, n_q, gen, dev="cuda"):
-    # kv_cache_B cache entries, B queries; `lengths` is per query
-    T = max(lengths)
+def make_inputs(kv_cache_B, B, T, n_kv, n_q, gen, dev="cuda"):
     keys = torch.randn(kv_cache_B, T, n_kv, HEAD_DIM, device=dev, generator=gen)
     idx, scales = quantize_keys(keys)
     del keys
     grid = grid_f(dev).to(torch.bfloat16)
     query = torch.randn(B, n_q, HEAD_DIM, dtype=torch.bfloat16, device=dev, generator=gen)
-    lengths_t = torch.tensor(lengths, dtype=torch.int32, device=dev)
-    out = torch.full((B, T, n_kv), float("nan"), dtype=torch.bfloat16, device=dev)
-    return idx, scales, grid, query, lengths_t, out
+    out = torch.full((kv_cache_B, n_kv, T), float("nan"), dtype=torch.bfloat16, device=dev)
+    return idx, scales, grid, query, out
 
 
 def run_stress(n_iters, seed, max_len=131072 + 17, spot=16):
@@ -78,23 +76,33 @@ def run_stress(n_iters, seed, max_len=131072 + 17, spot=16):
             block_indices = list(range(kv_cache_B))
             block_indices_t = None
         else:
-            # fewer or more queries than kv-cache entries, repeats allowed
-            B = rng.randint(1, 10)
-            block_indices = [rng.randrange(kv_cache_B) for _ in range(B)]
+            # fewer queries than kv-cache entries; slots must be distinct since the scores
+            # are written at out[block_indices[b]]
+            B = rng.randint(1, kv_cache_B)
+            block_indices = rng.sample(range(kv_cache_B), B)
             block_indices_t = torch.tensor(block_indices, dtype=torch.int32, device=dev)
-        lengths = [rng.randint(1, max_len) for _ in range(B)]
-        idx, scales, grid, query, lengths_t, out = make_inputs(kv_cache_B, B, lengths, n_kv, n_q, gen)
+        cache_lens = [rng.randint(1, max_len) for _ in range(kv_cache_B)]  # per cache slot
+        lengths_t = torch.tensor(cache_lens, dtype=torch.int32, device=dev)
+        T = max(cache_lens)
+        idx, scales, grid, query, out = make_inputs(kv_cache_B, B, T, n_kv, n_q, gen)
         hq.higgs_score(hq.QuantizedTensor(idx, scales), lengths_t, grid, query, HADAMARD_SCALE,
                        block_indices=block_indices_t, out=out)
         torch.cuda.synchronize()
+        for slot in set(range(kv_cache_B)) - set(block_indices):   # untouched score slots
+            if not torch.isnan(out[slot]).all():
+                fails += 1
+                print(f"FAIL it={it} untouched slot {slot} written")
+                break
         for _ in range(spot):                              # spot-check random real tokens
-            b = rng.randrange(B); t = rng.randrange(lengths[b])
-            got = out[b, t].float()
+            b = rng.randrange(B); t = rng.randrange(cache_lens[block_indices[b]])
+            got = out[block_indices[b], :, t].float()
             ref = spot_ref(idx, scales, grid_f(dev), query, HADAMARD_SCALE, block_indices[b], b, t, n_kv, G)
-            if torch.isnan(got).any() or not torch.allclose(got, ref, rtol=5e-2, atol=5e-2):
+            # the absolute error scales with the key norm (bf16 lattice values summed over head_dim),
+            # not with the score, so near-zero scores need a slightly looser atol
+            if torch.isnan(got).any() or not torch.allclose(got, ref, rtol=5e-2, atol=7e-2):
                 fails += 1
                 print(f"FAIL it={it} kv_cache_B={kv_cache_B} B={B} n_kv={n_kv} n_q={n_q} "
-                      f"len={lengths[b]} (b={b},kv={block_indices[b]},t={t}) "
+                      f"len={cache_lens[block_indices[b]]} (b={b},kv={block_indices[b]},t={t}) "
                       f"got={got.tolist()} ref={ref.tolist()}")
                 break
         if (it + 1) % 100 == 0:

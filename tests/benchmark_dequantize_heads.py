@@ -21,12 +21,12 @@ def bench(B, T, n_kv, grid):
     lengths = torch.full((B,), T, dtype=torch.int32, device="cuda")
     out = torch.empty(B, n_kv, T, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
     for _ in range(N_WARMUP):
-        hq.higgs_dequantize_heads(quantized, lengths, grid, HADAMARD_SCALE, out)
+        hq.higgs_dequantize_heads(quantized, lengths, grid, HADAMARD_SCALE, out=out)
     torch.cuda.synchronize()
     start, end = torch.cuda.Event(True), torch.cuda.Event(True)
     start.record()
     for _ in range(N_REP):
-        hq.higgs_dequantize_heads(quantized, lengths, grid, HADAMARD_SCALE, out)
+        hq.higgs_dequantize_heads(quantized, lengths, grid, HADAMARD_SCALE, out=out)
     end.record(); torch.cuda.synchronize()
     ms = start.elapsed_time(end) / N_REP
     gb = rows * (HEAD_DIM // 2 + 4 + HEAD_DIM * 2) / 1e9  # codes read + scale read + out write

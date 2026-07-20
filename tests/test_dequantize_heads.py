@@ -4,11 +4,14 @@ import torch
 from fast_hadamard_transform import hadamard_transform
 import higgs_quantization as hq
 
-# higgs_dequantize_heads is the inverse of higgs_quantize_heads(heads_first=True) with the
-# 4-bit [256, 2] grid: codes [B, n_kv, T, 64] + scales [B, n_kv, T] -> [B, n_kv, T, 128] bf16.
-# Codes/scales are produced by the real quantize kernel, then the dequantized output is compared
-# against a float32 reference (grid lookup -> * scale -> hadamard with 1/head_dim); padding
-# tokens must stay untouched. Reconstruction error vs the original keys is reported for context.
+# higgs_dequantize_heads is the decode-side inverse of higgs_quantize_heads(heads_first=True)
+# with the 4-bit [256, 2] grid. The whole preallocated kv cache (codes [max_B, n_kv, T, 64] +
+# scales [max_B, n_kv, T], filled by the real quantize kernel) is dequantized for a subset of
+# active requests into the same slots of a cache-shaped out:
+# out[block_indices[b]] = dequant(cache[block_indices[b]]) (distinct slots), with lengths given
+# per cache slot. The output is compared against a float32 reference (grid lookup -> * scale ->
+# hadamard with 1/head_dim); untouched slots and padding tokens must stay untouched.
+# Reconstruction error vs the original keys is reported for context.
 
 D = 2
 HEAD_DIM = 128
@@ -40,42 +43,68 @@ def run_stress(n_iters, seed, max_len=8192):
     fails = 0
     rel_err_sum, rel_err_n = 0.0, 0
     for it in range(n_iters):
-        B = rng.randint(1, 10)
         n_kv = rng.choice(KV_HEADS)
+        max_B = rng.randint(1, 8)
         min_len = 0 if it % 5 == 4 else 1                             # sometimes empty samples
-        lengths = [rng.randint(min_len, max_len) for _ in range(B)]
-        T = max(max(lengths), 1)
-        keys = torch.randn(B, n_kv, T, HEAD_DIM, dtype=torch.bfloat16, device=dev, generator=gen)
-        lengths_t = torch.tensor(lengths, dtype=torch.int32, device=dev)
+        cache_lengths = [rng.randint(min_len, max_len) for _ in range(max_B)]  # per cache slot
+        T = max(max(cache_lengths), 1)
+        keys = torch.randn(max_B, n_kv, T, HEAD_DIM, dtype=torch.bfloat16, device=dev, generator=gen)
+        lengths_t = torch.tensor(cache_lengths, dtype=torch.int32, device=dev)
 
+        # fill the whole cache with the real quantize kernel (identity prefill)
         quantized = hq.higgs_quantize_heads(keys, lengths_t, grid, heads_first=True)
-        out = torch.full_like(keys, float("nan"))                     # canary to catch padding writes
-        hq.higgs_dequantize_heads(quantized, lengths_t, grid, HADAMARD_SCALE, out)
+
+        identity = it % 4 == 0
+        if identity:
+            # block_indices=None + out=None path: all cache entries, identity mapping
+            batch = max_B
+            block_indices = list(range(max_B))
+            out = hq.higgs_dequantize_heads(quantized, lengths_t, grid, HADAMARD_SCALE)
+            has_canary = False
+        else:
+            # subset of active requests, distinct slots (out is written at the same slots)
+            batch = rng.randint(1, max_B)
+            block_indices = rng.sample(range(max_B), batch)
+            block_indices_t = torch.tensor(block_indices, dtype=torch.int32, device=dev)
+            out = torch.full((max_B, n_kv, T, HEAD_DIM), float("nan"),
+                             dtype=torch.bfloat16, device=dev)       # canary to catch stray writes
+            hq.higgs_dequantize_heads(quantized, lengths_t, grid, HADAMARD_SCALE,
+                                      block_indices=block_indices_t, out=out)
+            has_canary = True
         torch.cuda.synchronize()
 
         ok, msg = True, ""
-        for b in range(B):
-            L = lengths[b]
-            if L < T and not torch.isnan(out[b, :, L:]).all():
-                ok, msg = False, f"padding written at b={b}"
+        if has_canary:
+            for slot in set(range(max_B)) - set(block_indices):      # untouched cache slots
+                if not torch.isnan(out[slot]).all():
+                    ok, msg = False, f"untouched slot {slot} written"
+                    break
+        for b in range(batch):
+            if not ok:
+                break
+            slot = block_indices[b]
+            L = cache_lengths[slot]
+            if has_canary and L < T and not torch.isnan(out[slot, :, L:]).all():
+                ok, msg = False, f"padding written at slot {slot}"
                 break
             if L == 0:
                 continue
             ok, msg = check_sample(
-                quantized.idx[b, :, :L].reshape(-1, NCODES),
-                quantized.scales[b, :, :L].reshape(-1),
-                out[b, :, :L].reshape(-1, HEAD_DIM),
+                quantized.idx[slot, :, :L].reshape(-1, NCODES),
+                quantized.scales[slot, :, :L].reshape(-1),
+                out[slot, :, :L].reshape(-1, HEAD_DIM),
                 grid,
             )
             if not ok:
-                msg = f"b={b}: {msg}"
+                msg = f"b={b} slot={slot}: {msg}"
                 break
-            diff = (out[b, :, :L].float() - keys[b, :, :L].float()).norm()
-            rel_err_sum += (diff / keys[b, :, :L].float().norm()).item()
+            diff = (out[slot, :, :L].float() - keys[slot, :, :L].float()).norm()
+            rel_err_sum += (diff / keys[slot, :, :L].float().norm()).item()
             rel_err_n += 1
         if not ok:
             fails += 1
-            print(f"FAIL it={it} B={B} n_kv={n_kv} lengths={lengths}: {msg}")
+            print(f"FAIL it={it} max_B={max_B} batch={batch} n_kv={n_kv} "
+                  f"block_indices={block_indices} lengths={cache_lengths}: {msg}")
         if (it + 1) % 20 == 0:
             print(f"  {it + 1}/{n_iters} done, fails={fails}, "
                   f"mean relative reconstruction error {rel_err_sum / max(rel_err_n, 1):.4f}")

@@ -58,53 +58,87 @@ def run_stress(n_iters, seed, max_len=8192):
     tie_mismatches = 0
     total_codes = 0
     for it in range(n_iters):
-        B = rng.randint(1, 10)
         n_kv = rng.choice(KV_HEADS)
         d = rng.choice(DS)
         heads_first = rng.choice(LAYOUTS)
         grid = grid_f(d, dev)
         ncodes = HEAD_DIM // d
         min_len = 0 if it % 5 == 4 else 1                             # sometimes empty samples
-        lengths = [rng.randint(min_len, max_len) for _ in range(B)]
-        T = max(max(lengths), 1)
-        shape = (B, n_kv, T) if heads_first else (B, T, n_kv)
-        keys = torch.randn(*shape, HEAD_DIM, dtype=torch.bfloat16, device=dev, generator=gen)
-        lengths_t = torch.tensor(lengths, dtype=torch.int32, device=dev)
-        out = hq.QuantizedTensor(                                     # canary values to catch padding writes
-            idx=torch.full((*shape, ncodes), 255, dtype=torch.uint8, device=dev),
-            scales=torch.full(shape, float("nan"), dtype=torch.float32, device=dev),
-        )
-        hq.higgs_quantize_heads(keys, lengths_t, grid, out, heads_first=heads_first)
+
+        identity = it % 4 == 0
+        if identity:
+            # out=None path: the cache is allocated by the wrapper, identity mapping
+            max_B = batch = rng.randint(1, 8)
+            block_indices = list(range(batch))
+            block_indices_t = None
+        else:
+            # scatter path: batch new requests are written into distinct slots of a bigger cache
+            max_B = rng.randint(1, 10)
+            batch = rng.randint(1, max_B)
+            block_indices = rng.sample(range(max_B), batch)           # distinct: this is a scatter
+            block_indices_t = torch.tensor(block_indices, dtype=torch.int32, device=dev)
+
+        lengths_all = [rng.randint(min_len, max_len) for _ in range(max_B)]  # per cache slot
+        active_lengths = [lengths_all[s] for s in block_indices]
+        T_x = max(max(active_lengths), 1)                             # input padding
+        T_out = T_x if identity else T_x + rng.choice([0, 0, 17, 128])  # cache max_seq_len >= T_x
+        lengths_t = torch.tensor(lengths_all, dtype=torch.int32, device=dev)
+
+        x_shape = (batch, n_kv, T_x) if heads_first else (batch, T_x, n_kv)
+        keys = torch.randn(*x_shape, HEAD_DIM, dtype=torch.bfloat16, device=dev, generator=gen)
+
+        if identity:
+            out = hq.higgs_quantize_heads(keys, lengths_t, grid, heads_first=heads_first)
+        else:
+            cache_shape = (max_B, n_kv, T_out) if heads_first else (max_B, T_out, n_kv)
+            out = hq.QuantizedTensor(                                 # canary values to catch stray writes
+                idx=torch.full((*cache_shape, ncodes), 255, dtype=torch.uint8, device=dev),
+                scales=torch.full(cache_shape, float("nan"), dtype=torch.float32, device=dev),
+            )
+            hq.higgs_quantize_heads(keys, lengths_t, grid, out, heads_first=heads_first,
+                                    block_indices=block_indices_t)
         torch.cuda.synchronize()
 
+        if heads_first:                                               # tokens are dim 2
+            real = lambda t, i, L: t[i, :, :L]
+            pad = lambda t, i, L: t[i, :, L:]
+        else:                                                         # tokens are dim 1
+            real = lambda t, i, L: t[i, :L]
+            pad = lambda t, i, L: t[i, L:]
+
         ok, msg = True, ""
-        for b in range(B):
-            L = lengths[b]
-            if heads_first:                                           # tokens are dim 2
-                pad_scales, pad_idx = out.scales[b, :, L:], out.idx[b, :, L:]
-                real = lambda t: t[b, :, :L]
-            else:                                                     # tokens are dim 1
-                pad_scales, pad_idx = out.scales[b, L:], out.idx[b, L:]
-                real = lambda t: t[b, :L]
-            if L < T and (not torch.isnan(pad_scales).all() or not (pad_idx == 255).all()):
-                ok, msg = False, f"padding written at b={b}"
+        if not identity:
+            for slot in set(range(max_B)) - set(block_indices):       # untouched cache slots
+                if not torch.isnan(out.scales[slot]).all() or not (out.idx[slot] == 255).all():
+                    ok, msg = False, f"untouched slot {slot} written"
+                    break
+        for b in range(batch):
+            if not ok:
+                break
+            slot = block_indices[b]
+            L = lengths_all[slot]
+            if not identity and (not torch.isnan(pad(out.scales, slot, L)).all()
+                                 or not (pad(out.idx, slot, L) == 255).all()):
+                ok, msg = False, f"padding written at slot {slot}"
                 break
             if L == 0:
                 continue
             ok, ties, msg = check_sample(
-                real(keys).reshape(-1, HEAD_DIM),
-                real(out.idx).reshape(-1, ncodes),
-                real(out.scales).reshape(-1),
+                real(keys, b, L).reshape(-1, HEAD_DIM),
+                real(out.idx, slot, L).reshape(-1, ncodes),
+                real(out.scales, slot, L).reshape(-1),
                 grid,
             )
             if not ok:
-                msg = f"b={b}: {msg}"
+                msg = f"b={b} slot={slot}: {msg}"
                 break
             tie_mismatches += ties
             total_codes += L * n_kv * ncodes
         if not ok:
             fails += 1
-            print(f"FAIL it={it} B={B} n_kv={n_kv} d={d} heads_first={heads_first} lengths={lengths}: {msg}")
+            print(f"FAIL it={it} max_B={max_B} batch={batch} n_kv={n_kv} d={d} "
+                  f"heads_first={heads_first} T_x={T_x} T_out={T_out} "
+                  f"block_indices={block_indices} lengths={lengths_all}: {msg}")
         if (it + 1) % 20 == 0:
             print(f"  {it + 1}/{n_iters} done, fails={fails}, tie mismatches {tie_mismatches}/{total_codes}")
             torch.cuda.empty_cache()

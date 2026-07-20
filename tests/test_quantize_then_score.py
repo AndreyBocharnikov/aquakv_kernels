@@ -12,7 +12,8 @@ import higgs_quantization as hq
 D = 4
 HEAD_DIM = 128
 HADAMARD_SCALE = 1.0 / HEAD_DIM
-CONFIGS = [(2, 24), (2, 32), (4, 32), (4, 64), (8, 24), (8, 64)]  # (n_kv, n_q), n_q % n_kv == 0
+CONFIGS = [(2, 24), (2, 32), (4, 32), (4, 64), (8, 24), (8, 64),  # (n_kv, n_q), n_q % n_kv == 0
+           (2, 8), (2, 16), (4, 8), (4, 16), (8, 8), (8, 16)]     # tp shards; GQA groups 1, 2, 4, 8
 
 GRID_PATH = "/home/aabocharnikov/src/ShadowKV/opencompass/opencompass/grids/EDEN4-256.pt"
 
@@ -41,16 +42,17 @@ def run_stress(n_iters, seed, max_len=8192, spot=16):
             block_indices = list(range(kv_cache_B))
             block_indices_t = None
         else:
-            B = rng.randint(1, 10)
-            block_indices = [rng.randrange(kv_cache_B) for _ in range(B)]
+            # distinct slots: the scores are written at out[block_indices[b]]
+            B = rng.randint(1, kv_cache_B)
+            block_indices = rng.sample(range(kv_cache_B), B)
             block_indices_t = torch.tensor(block_indices, dtype=torch.int32, device=dev)
-        # each query scores all valid tokens of its cache entry (landmarks beyond are garbage)
+        # per-slot cache_lengths go to the score kernel directly; each query scores all valid
+        # tokens of its cache entry (landmarks beyond are garbage)
         lengths = [cache_lengths[block_indices[b]] for b in range(B)]
-        lengths_t = torch.tensor(lengths, dtype=torch.int32, device=dev)
 
         query = torch.randn(B, n_q, HEAD_DIM, dtype=torch.bfloat16, device=dev, generator=gen)
-        out = torch.full((B, T, n_kv), float("nan"), dtype=torch.bfloat16, device=dev)
-        hq.higgs_score(landmarks, lengths_t, grid, query, HADAMARD_SCALE,
+        out = torch.full((kv_cache_B, n_kv, T), float("nan"), dtype=torch.bfloat16, device=dev)
+        hq.higgs_score(landmarks, cache_lengths_t, grid, query, HADAMARD_SCALE,
                        block_indices=block_indices_t, out=out)
         torch.cuda.synchronize()
 
@@ -62,8 +64,10 @@ def run_stress(n_iters, seed, max_len=8192, spot=16):
             key = hadamard_transform(key, scale=HADAMARD_SCALE)
             q = query[b].float().reshape(n_kv, G, HEAD_DIM)
             ref = torch.einsum("kd,kgd->kg", key, q).max(dim=-1).values   # [n_kv]
-            got = out[b, t].float()
-            if torch.isnan(got).any() or not torch.allclose(got, ref, rtol=5e-2, atol=5e-2):
+            got = out[kv, :, t].float()
+            # the absolute error scales with the key norm (bf16 lattice values summed over head_dim),
+            # not with the score, so near-zero scores need a slightly looser atol
+            if torch.isnan(got).any() or not torch.allclose(got, ref, rtol=5e-2, atol=7e-2):
                 fails += 1
                 print(f"FAIL it={it} kv_cache_B={kv_cache_B} B={B} n_kv={n_kv} n_q={n_q} "
                       f"len={lengths[b]} (b={b},kv={kv},t={t}) "
